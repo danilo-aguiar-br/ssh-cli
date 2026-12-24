@@ -26,7 +26,7 @@
 //! | `masking`       | Unicode-safe masking of sensitive values                      |
 //! | `output`        | Sole module authorized for stdout/stderr data emission        |
 //! | `paths`         | Path validation and normalization (anti-traversal, NFC)       |
-//! | `signals`       | One-shot SIGINT/SIGTERM flags + cooperative `should_stop`     |
+//! | `signals`       | One-shot stop-signal flags + cooperative `should_stop`        |
 //! | `tracing_setup` | Process-local `tracing` install (stderr; no OTEL / no files)  |
 //! | `validation`    | Parse→serde→validator pipeline for config/import (no OTEL)    |
 //! | `domain`        | Newtypes: `VpsName`, `Rfc3339Utc`, `BatchRunId`, `HttpsUrl`…          |
@@ -99,6 +99,8 @@ pub mod domain;
 pub mod error;
 /// Structured error types (`thiserror`) and sysexits-style exit codes.
 pub mod errors;
+/// Final error report and exit code of one invocation.
+mod exit_report;
 /// Unix secret file/dir permission helpers (G-AUD-24).
 pub mod fs_perm;
 pub mod i18n;
@@ -140,11 +142,12 @@ pub mod vps;
 pub(crate) mod test_util;
 
 use anyhow::Result;
+pub use exit_report::resolve_exit_code;
 
 /// Runs ssh-cli from the command-line arguments.
 ///
 /// One-shot lifecycle (Rules Rust CLI one-shot — six phases):
-/// 1. **Init** — SIGINT/SIGTERM handlers, bootstrap tracing (stderr, error-only).
+/// 1. **Init** — SIGINT/SIGTERM/SIGHUP handlers, bootstrap tracing (stderr, error-only).
 /// 2. Platform (UTF-8 / TTY).
 /// 3. **Parse** — clap derive.
 /// 4. **Validate / configure** — reload log filter from `-v` only (ambient `RUST_LOG` ignored), terminal, i18n.
@@ -190,9 +193,9 @@ use anyhow::Result;
 ///
 /// # Graceful shutdown policy (Rules Rust — one-shot minimum)
 ///
-/// - Detect SIGINT/SIGTERM early; long ops poll [`signals::should_stop`].
+/// - Detect SIGINT/SIGTERM/SIGHUP early; long ops poll [`signals::should_stop`].
 /// - Tunnel stops accepts, drains/aborts tracked forwards, then disconnects.
-/// - Flush stdio; shut down Tokio runtime; exit **130** / **141** / **143**.
+/// - Flush stdio; shut down Tokio runtime; exit **129** / **130** / **141** / **143**.
 /// - Not a daemon: no readiness probes, SIGHUP reload, or `TaskTracker` tree.
 ///
 /// # JSON wire policy (Rules Rust — JSON / NDJSON)
@@ -230,7 +233,7 @@ use anyhow::Result;
 /// # i18n policy (Rules Rust — multi-idioma / locale do SO)
 ///
 /// - **Boot order:** platform console + runtime detect → TTY/color → locale → rest.
-/// - **Detection:** single `sys_locale::get_locale` call; never portable raw `LANG`.
+/// - **Detection:** `sys_locale::get_locales`, first preference with a translation; never raw `LANG`.
 /// - **Parse / negotiate:** `unic-langid` + `fluent-langneg` against [`i18n::Language::AVAILABLE`].
 /// - **State:** one immutable [`std::sync::OnceLock`] language per process (no mid-session mix).
 /// - **Overrides:** `--lang` > XDG `lang` file (`locale set`) > system > `en` (`SSH_CLI_LANG` not a store).
@@ -354,6 +357,7 @@ pub async fn run() -> Result<()> {
 pub async fn run_with_args(args: cli::CliArgs) -> Result<()> {
     // Phase 4: configure from args (logs → terminal/TTY → locale before any UI)
     tracing_setup::initialize_logs(args.verbose);
+    platform::log_runtime();
     terminal::initialize(args.no_color)?;
     i18n::initialize_language(args.lang.as_deref(), args.config_dir.as_deref())?;
     // Shaping is installed before any command runs so every payload leaving the
@@ -385,176 +389,4 @@ fn install_agent_shape(args: &cli::CliArgs) -> Result<()> {
         max_output_bytes: args.max_output_bytes,
     });
     Ok(())
-}
-
-/// Prints a product error envelope and returns its exit code.
-fn emit_resolved_ssh_error(ssh_err: &errors::SshCliError, wants_json: bool) -> i32 {
-    let code = ssh_err.exit_code();
-    let remote = match ssh_err {
-        errors::SshCliError::CommandFailed { exit_code, .. } => Some(*exit_code),
-        _ => None,
-    };
-    if wants_json {
-        // Envelope DTO owns the message String (required by serde).
-        // G-RETRY / G-ERR-08: error_code + error_class + retryable.
-        let _ = output::print_error_envelope(
-            code,
-            ssh_err.error_code(),
-            &ssh_err.to_string(),
-            remote,
-            ssh_err.classify(),
-            ssh_err.is_retryable(),
-            ssh_err.suggestion(),
-        );
-    } else if let Some(localized) = i18n::localized_error_text(ssh_err) {
-        // B2: human branch only. The JSON envelope above deliberately keeps the
-        // English Display, because agents parse `error_code`, never prose.
-        let _ = output::print_error(&localized);
-    } else {
-        // G-MAC-01: Display via write_fmt — no temporary String.
-        // Reached for error codes without a translation (io, json, toml_*, …).
-        let _ = output::print_error_fmt(format_args!("{ssh_err}"));
-    }
-    let _ = std::io::Write::flush(&mut std::io::stderr());
-    code
-}
-
-/// Maps a [`run`] / [`run_with_args`] result to a sysexits-aligned exit code.
-///
-/// Side effect: on domain errors (and not signal/pipe), prints the human or
-/// JSON error envelope to stderr via [`output`] (same contract as the binary).
-///
-/// Prefer this from `main` so exit policy stays in the library (G-IO-11).
-///
-/// Recovers [`errors::SshCliError`] and bare [`crate::domain::DomainError`]
-/// that bubbled through `anyhow` without the product wrapper (R-04 / R-14).
-///
-/// # Examples
-///
-/// ```
-/// use ssh_cli::{errors::exit_codes, resolve_exit_code};
-///
-/// assert_eq!(resolve_exit_code(Ok(())), exit_codes::EX_OK);
-/// ```
-#[must_use]
-pub fn resolve_exit_code(result: Result<()>) -> i32 {
-    match result {
-        Ok(()) => signals::signal_exit_code().unwrap_or(errors::exit_codes::EX_OK),
-        Err(e) => {
-            if let Some(sig) = signals::signal_exit_code() {
-                return sig;
-            }
-            if errors::anyhow_is_broken_pipe(&e) {
-                return errors::exit_codes::EX_PIPE;
-            }
-            let wants_json = output::wants_json_errors();
-            if let Some(ssh_err) = e.downcast_ref::<errors::SshCliError>() {
-                return emit_resolved_ssh_error(ssh_err, wants_json);
-            }
-            if let Some(domain) = e.downcast_ref::<crate::domain::DomainError>() {
-                let ssh_err = errors::SshCliError::from(domain.clone());
-                return emit_resolved_ssh_error(&ssh_err, wants_json);
-            }
-            // Walk the chain for DomainError / SshCliError nested under context.
-            for cause in e.chain().skip(1) {
-                if let Some(ssh_err) = cause.downcast_ref::<errors::SshCliError>() {
-                    return emit_resolved_ssh_error(ssh_err, wants_json);
-                }
-                if let Some(domain) = cause.downcast_ref::<crate::domain::DomainError>() {
-                    let ssh_err = errors::SshCliError::from(domain.clone());
-                    return emit_resolved_ssh_error(&ssh_err, wants_json);
-                }
-            }
-            // D15: `src/output/emit.rs` returns `io::Result`, and 28 product call
-            // sites propagate it with a bare `?` into `anyhow::Result`. The result
-            // was that one identical failure reported two different contracts:
-            // `schema` mapped it and exited 74 with `error_code: "io"`, while
-            // `commands` and `vps export` leaked it here and exited 1 with
-            // `error_code: "unexpected"`. Measured with `> /dev/full` (ENOSPC).
-            //
-            // Classifying at this seam fixes every call site at once and keeps
-            // `emit.rs` on `io::Result`, which is the honest type for a writer.
-            // `io::Error` is not `Clone`, so the kind and message are rebuilt.
-            for cause in e.chain() {
-                if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-                    let ssh_err = errors::SshCliError::Io(std::io::Error::new(
-                        io_err.kind(),
-                        io_err.to_string(),
-                    ));
-                    return emit_resolved_ssh_error(&ssh_err, wants_json);
-                }
-            }
-            let code = errors::exit_codes::EX_GENERAL;
-            if wants_json {
-                let _ = output::print_error_envelope(
-                    code,
-                    "unexpected",
-                    &e.to_string(),
-                    None,
-                    errors::ErrorClass::Permanent,
-                    false,
-                    Some("unexpected non-domain error; do not blind-retry"),
-                );
-            } else {
-                // C2: the untyped branch is localized too. B2 wired every typed
-                // `SshCliError` through i18n and left this one printing the raw
-                // English `anyhow` chain under `--lang pt-BR`. Only the label is
-                // translated; the chain itself stays verbatim so no diagnostic
-                // detail is lost.
-                let _ = output::print_error(&i18n::localized_unexpected_text(&e.to_string()));
-            }
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-            code
-        }
-    }
-}
-
-#[cfg(test)]
-mod resolve_exit_tests {
-    use super::*;
-    use crate::errors::{exit_codes, SshCliError};
-
-    #[test]
-    fn resolve_ok_is_ex_ok_without_signal() {
-        // If a prior test left signal flags set, signal_exit_code wins — only
-        // assert the pure Ok path when no signal is active.
-        if signals::signal_exit_code().is_none() {
-            assert_eq!(resolve_exit_code(Ok(())), exit_codes::EX_OK);
-        }
-    }
-
-    #[test]
-    fn resolve_broken_pipe_is_141() {
-        let err = SshCliError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"));
-        // Prefer signal exit if a concurrent test set flags; otherwise EPIPE.
-        let code = resolve_exit_code(Err(err.into()));
-        assert!(
-            code == exit_codes::EX_PIPE
-                || code == exit_codes::EX_SIGINT
-                || code == exit_codes::EX_SIGTERM,
-            "unexpected exit code {code}"
-        );
-    }
-
-    #[test]
-    fn resolve_auth_failed_is_77_without_signal() {
-        if signals::signal_exit_code().is_some() {
-            return;
-        }
-        let code = resolve_exit_code(Err(SshCliError::AuthenticationFailed.into()));
-        assert_eq!(code, exit_codes::EX_NOPERM);
-    }
-
-    #[test]
-    fn resolve_bare_domain_error_is_usage_not_unexpected() {
-        if signals::signal_exit_code().is_some() {
-            return;
-        }
-        let d = crate::domain::DomainError::new(
-            "vps_auth",
-            "primary auth methods are mutually exclusive",
-        );
-        let code = resolve_exit_code(Err(anyhow::Error::new(d)));
-        assert_eq!(code, exit_codes::EX_USAGE);
-    }
 }

@@ -94,7 +94,7 @@ pub struct VpsRecord {
     /// Schema version for this record.
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    /// RFC 3339 inclusion timestamp (`DateTime<Utc>` newtype).
+    /// RFC 3339 inclusion timestamp, always in UTC.
     #[serde(default = "default_added_at", alias = "adicionado_em")]
     pub added_at: Rfc3339Utc,
     /// Optional host tags for fleet selection (G-O2). Empty on legacy records.
@@ -112,6 +112,9 @@ pub struct VpsRecord {
     /// Client private key PEM path for mTLS (optional; required with cert).
     #[serde(default)]
     pub tls_client_key: Option<String>,
+    /// Absolute path of the PEM with the only CAs trusted for this host (optional).
+    #[serde(default)]
+    pub tls_ca: Option<String>,
 }
 
 fn default_max_command_chars() -> CharLimit {
@@ -171,6 +174,7 @@ impl std::fmt::Debug for VpsRecord {
                 "tls_client_key",
                 &self.tls_client_key.as_ref().map(|_| "<redacted-path>"),
             )
+            .field("tls_ca", &self.tls_ca)
             .finish()
     }
 }
@@ -232,6 +236,7 @@ impl VpsRecord {
             tls_sni: None,
             tls_client_cert: None,
             tls_client_key: None,
+            tls_ca: None,
         })
     }
 

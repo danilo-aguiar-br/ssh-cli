@@ -7,6 +7,7 @@
 //! 1. CLI flags (`--secrets-key-file`, `--use-keyring`, `--allow-plaintext-secrets`)
 //! 2. OS keyring when enabled (`service=ssh-cli`, `user=secrets-primary-key`; legacy read alias)
 //! 3. XDG `secrets.key` file (next to `config.toml`), auto-created on first write
+//! 4. OS keyring without the flag; one that does not answer is an error, never "no key"
 //!
 //! **Env-as-store is forbidden (G-ERR-13 / G-UNSAFE):** if `SSH_CLI_SECRETS_KEY` or
 //! `SSH_CLI_SECRETS_KEY_FILE` is present, load **fails closed** with a clear error
@@ -50,12 +51,22 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aead;
 mod init_key;
+mod key_scope;
 mod keyring_store;
+mod next_key;
 
 pub use aead::SecretContext;
 use aead::{decrypt_secret, encrypt_secret};
-use keyring_store::read_keyring;
+pub(crate) use key_scope::{
+    all_sealed, open_sealed, opened_key, opened_key_for_save, opened_source, remember_opened, seal,
+};
 pub use keyring_store::{delete_key_from_keyring, write_key_to_keyring};
+use keyring_store::{read_keyring, require_requested_store};
+use next_key::{absent_when_unreachable, SEALED_PREFIX};
+pub(crate) use next_key::{
+    finish_cut_rotation, next_key_path, refuse_first_seal_behind_link, refuse_key_behind_link,
+    refuse_key_shared_with_sibling, sealed_with, KeyHome,
+};
 
 /// Prefix for legacy encrypted blobs without associated data (read-only).
 pub const ENC_PREFIX: &str = "sshcli-enc:v1:";
@@ -235,6 +246,15 @@ pub fn secrets_config_dir() -> SshCliResult<PathBuf> {
     crate::paths::xdg_config_dir()
 }
 
+/// Registry in use, resolved from the same override as [`secrets_config_dir`].
+///
+/// # Errors
+/// Returns the errors of [`crate::vps::resolve_config_path`].
+pub(crate) fn registry_path() -> SshCliResult<PathBuf> {
+    let dir = lock_global(&DIR_CONFIG_OVERRIDE).clone();
+    crate::vps::resolve_config_path(dir.as_deref())
+}
+
 /// Canonical path of the local primary-key file.
 ///
 /// # Errors
@@ -243,29 +263,13 @@ pub fn secrets_key_path() -> SshCliResult<PathBuf> {
     Ok(secrets_config_dir()?.join(KEY_FILE_NAME))
 }
 
-/// Resolves primary key and source (does not auto-create).
-///
-/// # Errors
-/// Returns an error if a configured key source exists but cannot be read or parsed.
-pub fn load_primary_key() -> SshCliResult<(Option<PrimaryKey>, KeySource)> {
-    // CLI flag: --secrets-key-file
-    let secrets_key_file = lock_global(&RUNTIME_FLAGS).secrets_key_file.clone();
-    if let Some(path) = secrets_key_file {
-        let mut text =
-            crate::paths::read_text_capped(&path, crate::paths::MAX_SECRETS_KEY_FILE_BYTES)
-                .map_err(|e| {
-                    SshCliError::InvalidArgument(format!(
-                        "failed reading --secrets-key-file {}: {e}",
-                        path.display()
-                    ))
-                })?;
-        let key = parse_hex_key(text.trim())
-            .map_err(|e| SshCliError::InvalidArgument(format!("invalid --secrets-key-file: {e}")));
-        text.zeroize();
-        return Ok((Some(key?), KeySource::ConfigFile));
-    }
+/// Path given by `--secrets-key-file`.
+pub(crate) fn explicit_key_file() -> Option<PathBuf> {
+    lock_global(&RUNTIME_FLAGS).secrets_key_file.clone()
+}
 
-    // G-ERR-13: env-as-store for key material is forbidden (fail closed).
+/// Fails closed when key material comes from the environment (G-ERR-13).
+fn refuse_env_key() -> SshCliResult<()> {
     if std::env::var_os(ENV_SECRETS_KEY).is_some()
         || std::env::var_os(ENV_SECRETS_KEY_FILE).is_some()
     {
@@ -274,9 +278,53 @@ pub fn load_primary_key() -> SshCliResult<(Option<PrimaryKey>, KeySource)> {
              (`{APP_NAME} secrets init`) or --secrets-key-file"
         )));
     }
+    Ok(())
+}
 
-    let use_keyring_flag = lock_global(&RUNTIME_FLAGS).use_keyring;
-    if use_keyring_flag {
+/// Reads a key file of the profile, or `None` when there is no such file.
+///
+/// G-ERR-R01: failing to *read* the file is I/O and garbage inside it is a usage error,
+/// because the two need different fixes. Too big, not text or a folder is garbage too.
+fn read_key_file(path: &Path) -> SshCliResult<Option<PrimaryKey>> {
+    let text = match crate::paths::read_text_capped(path, crate::paths::MAX_SECRETS_KEY_FILE_BYTES)
+    {
+        Ok(text) => Zeroizing::new(text),
+        Err(e) => {
+            use std::io::ErrorKind;
+            return match e.kind() {
+                ErrorKind::NotFound => Ok(None),
+                ErrorKind::InvalidData | ErrorKind::IsADirectory => Err(
+                    SshCliError::InvalidArgument(format!("invalid {}: {e}", path.display())),
+                ),
+                _ => Err(SshCliError::Io(e).at_path("cannot read the primary-key", path)),
+            };
+        }
+    };
+    parse_hex_key(&text)
+        .map(Some)
+        .map_err(|e| SshCliError::InvalidArgument(format!("invalid {}: {e}", path.display())))
+}
+
+/// Resolves primary key and source (does not auto-create).
+///
+/// # Errors
+/// Returns an error if a configured key source exists but cannot be read or parsed, and
+/// [`SshCliError::Unavailable`] when only a store that does not answer may hold the key.
+pub fn load_primary_key() -> SshCliResult<(Option<PrimaryKey>, KeySource)> {
+    // CLI flag: --secrets-key-file
+    if let Some(path) = explicit_key_file() {
+        let key = read_key_file(&path)?.ok_or_else(|| {
+            SshCliError::InvalidArgument(format!(
+                "--secrets-key-file does not exist: {}",
+                path.display()
+            ))
+        })?;
+        return Ok((Some(key), KeySource::ConfigFile));
+    }
+
+    refuse_env_key()?;
+
+    if keyring_requested() {
         match read_keyring() {
             Ok(Some(key)) => return Ok((Some(key), KeySource::Keyring)),
             Ok(None) => {}
@@ -286,43 +334,28 @@ pub fn load_primary_key() -> SshCliResult<(Option<PrimaryKey>, KeySource)> {
         }
     }
 
-    let path = secrets_key_path()?;
-    if path.is_file() {
-        // G-ERR-R01: failing to *read* the key file is I/O, not a data error. The file
-        // being unreadable and the file holding garbage are different problems with
-        // different fixes, and they shared exit 65.
-        let mut text =
-            crate::paths::read_text_capped(&path, crate::paths::MAX_SECRETS_KEY_FILE_BYTES)
-                .map_err(|e| {
-                    tracing::debug!(err = %e, path = %path.display(), "failed reading secrets key");
-                    e
-                })?;
-        let key = parse_hex_key(text.trim())
-            .map_err(|e| SshCliError::InvalidArgument(format!("invalid {KEY_FILE_NAME}: {e}")));
-        text.zeroize();
-        return Ok((Some(key?), KeySource::XdgFile));
+    if let Some(key) = read_key_file(&secrets_key_path()?)? {
+        return Ok((Some(key), KeySource::XdgFile));
     }
 
     // No file and no flag: a key stored by a previous `secrets init --keyring` is still
     // the primary key of this profile, so it must be found without repeating the flag.
-    // A store that does not answer is not an error here; it just means there is no key
-    // in the store either, and the caller falls back to "absent" as before.
-    match read_keyring() {
-        Ok(Some(key)) => return Ok((Some(key), KeySource::Keyring)),
-        Ok(None) => {}
-        Err(e) => tracing::debug!(err = %e, "keyring not reachable while resolving the key"),
-    }
-
-    Ok((None, KeySource::Absent))
+    Ok(match read_keyring()? {
+        Some(key) => (Some(key), KeySource::Keyring),
+        None => (None, KeySource::Absent),
+    })
 }
 
 /// Ensures a key for **write**: loads existing or auto-creates `secrets.key`
 /// (unless plaintext opt-out).
 ///
 /// # Errors
-/// Returns an error if auto-creating `secrets.key` fails when encryption is required.
+/// Returns an error if auto-creating `secrets.key` fails when encryption is required, and
+/// [`SshCliError::Unavailable`] when `--use-keyring` selects a store that does not answer.
 pub fn ensure_key_for_write() -> SshCliResult<(Option<PrimaryKey>, KeySource)> {
-    let (existing, source) = load_primary_key()?;
+    require_requested_store()?;
+    let (existing, source) =
+        absent_when_unreachable(load_primary_key(), (None, KeySource::Absent))?;
     if existing.is_some() {
         return Ok((existing, source));
     }
@@ -330,8 +363,14 @@ pub fn ensure_key_for_write() -> SshCliResult<(Option<PrimaryKey>, KeySource)> {
         return Ok((None, KeySource::Absent));
     }
     let path = secrets_key_path()?;
-    let mut hex = generate_hex_key()?;
-    write_key_file(&path, &hex, false)?;
+    let hex = Zeroizing::new(generate_hex_key()?);
+    if let Err(e) = write_key_file(&path, &hex, false) {
+        // Another process created the key first: that one is the key of the profile.
+        return match read_key_file(&path)? {
+            Some(key) => Ok((Some(key), KeySource::XdgFile)),
+            None => Err(e),
+        };
+    }
     AUTO_KEY_CREATED.store(true, Ordering::Relaxed);
     tracing::info!(
         path = %path.display(),
@@ -343,25 +382,27 @@ pub fn ensure_key_for_write() -> SshCliResult<(Option<PrimaryKey>, KeySource)> {
     let key = parse_hex_key(&hex).map_err(|e| {
         tracing::error!(err = %e, "generated key failed round-trip parse");
         SshCliError::software("key_encoding")
-    });
-    hex.zeroize();
-    Ok((Some(key?), KeySource::XdgFile))
+    })?;
+    Ok((Some(key), KeySource::XdgFile))
 }
 
 /// Current status (without loading material into logs).
 ///
 /// # Errors
-/// Returns the errors of [`secrets_key_path`] and [`load_primary_key`].
+/// Returns the errors of [`secrets_key_path`] and [`load_primary_key`]. Without
+/// `--use-keyring`, a store that does not answer only means that there is no key.
 pub fn secrets_status() -> SshCliResult<SecretsStatus> {
-    let key_file_path = secrets_key_path()?;
-    let (key, source) = load_primary_key()?;
-    let encryption_active = key.is_some();
     // A8: dropping the `Zeroizing` scrubs the material; no manual call needed.
-    drop(key);
+    let (_, source) = absent_when_unreachable(load_primary_key(), (None, KeySource::Absent))?;
+    status_with(source)
+}
+
+/// Status of a profile whose key comes from `source`.
+pub(crate) fn status_with(source: KeySource) -> SshCliResult<SecretsStatus> {
     Ok(SecretsStatus {
         source,
-        encryption_active,
-        key_file_path,
+        encryption_active: source != KeySource::Absent,
+        key_file_path: secrets_key_path()?,
         plaintext_opt_out: plaintext_allowed(),
     })
 }
@@ -387,7 +428,8 @@ pub fn serialize_secret(plaintext: &str) -> SshCliResult<String> {
 /// Serializes a secret bound to `ctx` (A7): writes a `v2` blob sealed with AAD.
 ///
 /// # Errors
-/// Returns an error if key resolution, RNG, or AEAD encryption fails.
+/// Returns an error if key resolution, RNG, or AEAD encryption fails, and
+/// [`SshCliError::InvalidArgument`] for a plaintext that would be read back as a blob.
 pub fn serialize_secret_in_context(
     ctx: SecretContext<'_>,
     plaintext: &str,
@@ -395,8 +437,15 @@ pub fn serialize_secret_in_context(
     if plaintext.is_empty() {
         return Ok(String::new());
     }
-    let (key, _) = ensure_key_for_write()?;
-    match key {
+    match key_scope::sealing_key()? {
+        // The registry would not open again, because no key opens such a value.
+        None if plaintext.starts_with(SEALED_PREFIX) => Err(key_scope::keep_typed(
+            SshCliError::InvalidArgument(format!(
+                "a secret that starts with `{SEALED_PREFIX}` cannot be stored in plaintext, \
+                 because it would be read back as an encrypted one; run without \
+                 --allow-plaintext-secrets; nothing was saved"
+            )),
+        )),
         None => Ok(plaintext.to_string()),
         // `key` is dropped scrubbed at the end of this arm (A8).
         Some(key) => encrypt_secret(&key, plaintext, ctx),
@@ -425,16 +474,20 @@ pub fn deserialize_secret(stored: &str) -> SshCliResult<String> {
 /// # Errors
 /// Missing primary key, malformed blob, or AEAD verification failure.
 pub fn deserialize_secret_in_context(ctx: SecretContext<'_>, stored: &str) -> SshCliResult<String> {
+    if key_scope::surveyed(stored) {
+        return Ok(String::new());
+    }
     if !is_encrypted_blob(stored) {
         return Ok(stored.to_string());
     }
-    let (key, _) = load_primary_key()?;
-    let key = key.ok_or_else(|| {
-        SshCliError::InvalidArgument(format!(
-            "config contains encrypted secrets; run `{APP_NAME} secrets init` (XDG `{KEY_FILE_NAME}`) or pass `--secrets-key-file PATH` / `--use-keyring` (env key material is not supported)"
-        ))
-    })?;
-    decrypt_secret(&key, stored, ctx)
+    let opened = match key_scope::opening_key()? {
+        Some(key) => decrypt_secret(&key, stored, ctx),
+        None => Err(key_scope::missing_key()),
+    };
+    if opened.is_err() {
+        key_scope::note_unopened();
+    }
+    opened
 }
 
 /// Generates [`PRIMARY_KEY_LEN_BYTES`] random bytes as [`PRIMARY_KEY_HEX_LEN`] hex chars.
@@ -459,11 +512,8 @@ pub fn generate_hex_key() -> SshCliResult<String> {
 pub fn write_key_file(path: &Path, hex64: &str, force: bool) -> SshCliResult<()> {
     let _ = parse_hex_key(hex64)
         .map_err(|e| SshCliError::InvalidArgument(format!("invalid key: {e}")))?;
-    if path.exists() && !force {
-        return Err(SshCliError::InvalidArgument(format!(
-            "{} already exists; use --force to overwrite",
-            path.display()
-        )));
+    if !force && std::fs::symlink_metadata(path).is_ok() {
+        return Err(key_file_exists(path));
     }
     if let Some(parent_dir) = path.parent() {
         crate::fs_perm::ensure_config_dir(parent_dir)?;
@@ -480,12 +530,32 @@ pub fn write_key_file(path: &Path, hex64: &str, force: bool) -> SshCliResult<()>
     tmp.write_all(b"\n").map_err(SshCliError::Io)?;
     tmp.as_file().sync_all().map_err(SshCliError::Io)?;
     crate::fs_perm::set_secret_file_mode(tmp.path())?;
+    if !force {
+        // Creates the name only when nobody holds it, whatever the check above saw.
+        tmp = match tmp.persist_noclobber(path) {
+            Ok(_) => {
+                crate::fs_perm::sync_parent_dir(parent_dir);
+                return Ok(());
+            }
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(key_file_exists(path));
+            }
+            // Some filesystems have neither an exclusive rename nor hard links.
+            Err(e) => e.file,
+        };
+    }
     // `PersistError` wraps the underlying `io::Error`; unwrapping it keeps the real
     // cause instead of flattening "permission denied" into a formatted string.
     tmp.persist(path).map_err(|e| SshCliError::Io(e.error))?;
-    // Best-effort re-apply after rename (matches prior ignore-on-error chmod).
-    let _ = crate::fs_perm::set_secret_file_mode(path);
+    crate::fs_perm::sync_parent_dir(parent_dir);
     Ok(())
+}
+
+fn key_file_exists(path: &Path) -> SshCliError {
+    SshCliError::InvalidArgument(format!(
+        "{} already exists; use --force to overwrite",
+        path.display()
+    ))
 }
 
 /// Re-exported so callers keep using `secrets::init_primary_key`.

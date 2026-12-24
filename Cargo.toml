@@ -1,6 +1,6 @@
 [package]
 name = "ssh-cli"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2021"
 rust-version = "1.89"
 default-run = "ssh-cli"
@@ -137,7 +137,7 @@ clap_complete = "4.5"
 clap_mangen = "0.2"
 human-panic = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # G-SERDE-01: pipeline 4-crates (rules_rust_serde_validacao_robusta)
 validator = { version = "0.20", features = ["derive"] }
 serde_path_to_error = "0.1"
@@ -190,7 +190,7 @@ keyring = { version = "4.2.0", features = ["v1"] }
 # Logging and errors (Rules Rust — tracing; no OTEL / no file rotation for CLI)
 tracing = "0.1"
 # Explicit features: fmt + env-filter + registry (reload) + tracing-log bridge.
-# No default-features pull of unused json/chrono/time (size-sensitive one-shot).
+# No default-features pull of unused json/time (size-sensitive one-shot).
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "std",
     "fmt",
@@ -206,26 +206,39 @@ thiserror = "2.0"
 anyhow = "1.0"
 
 # Utilities — domain types (G-DOM / rules_rust_tipos_de_dominio)
-# Floor: chrono ≥ 0.4.20 (RUSTSEC-2020-0159). Coordinated serde on chrono+uuid+url.
-chrono = { version = "0.4.45", features = ["serde", "clock"] }
+# `time` is only the RFC 3339 engine behind `Rfc3339Utc`, which owns its serde and its
+# output format. Floor: time >= 0.3.47 (RUSTSEC-2026-0009).
+time = { version = "0.3.53", default-features = false, features = ["std", "parsing"] }
 uuid = { version = "1.24", features = ["v4", "v7", "serde"] }
-url = { version = "2.5", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 
 # Async traits to enable test mocks.
 async-trait = "0.1"
 
 # Real SSH via russh (GAP-SSH-DEP-002 / 0.3.8).
-# `default-features = false` avoids pulling `rsa` 0.9.x (RUSTSEC-2023-0071 Marvin Attack).
 # `aws-lc-rs` only crypto backend (G-TLS: no OpenSSL / no ring dual provider).
 # G-TLS-05: no `flate2` — product prefers SSH compression `none` only (G-TLS-04).
-# MSRV 1.89: russh 0.65 declares `rust-version = "1.89"`; keyring 4 needs 1.88.
-# Security floor: russh >= 0.65.0 closes RUSTSEC-2026-0492 (forged client channel
-# callbacks, fixed in 0.63.1), RUSTSEC-2026-0495 (agent confirm), GHSA-fw5c-8223-6h42
-# (zero max packet stalls channel writes) and GHSA-3hm4-p7h4-rvwp (nested certificate
-# stack exhaustion before auth).
-russh = { version = "0.65", default-features = false, features = ["aws-lc-rs"], optional = true }
+# Each algorithm family is a feature of its own since 0.66. Left out: AES-CBC, the
+# NIST-curve exchanges, ML-DSA keys and SHA-1 MACs, which this client never offered.
+# `key-rsa` brings `rsa` 0.10, where RUSTSEC-2023-0071 (Marvin Attack) is fixed.
+# MSRV 1.89: russh 0.67 declares `rust-version = "1.89"`; keyring 4 needs 1.88.
+# Security floor: russh >= 0.67.1 closes GHSA-ppq4-8rhp-9xrq, GHSA-7qgr-cjxw-6vjf,
+# GHSA-m769-ww2m-fh88 (channels that the client did not ask for) and
+# GHSA-2g9f-8rqf-xc75 (host key not checked again on rekey). 0.67.0 was yanked.
+russh = { version = "0.67.1", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-gcm",
+    "cipher-aes-ctr",
+    "kex-mlkem",
+    "kex-dh",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+], optional = true }
 # G-SFTP-01: SFTP v3 client subsystem (trustScore 6.9 — use only docs.rs-confirmed APIs).
-russh-sftp = { version = "2.3", optional = true }
+russh-sftp = { version = "4.0.0", optional = true }
+# Only `InspectReader`, which counts the entries of an SFTP listing as they arrive.
+tokio-util = { version = "0.7", default-features = false, features = ["io-util"], optional = true }
 
 # ── TLS (SSH-over-TLS / mTLS / ACME) — rustls only, aws_lc_rs provider ────────
 # Floor: rustls ≥ 0.23.18 (Acceptor CVE window 0.23.13–0.23.17 banned).
@@ -251,20 +264,30 @@ instant-acme = { version = "0.8", default-features = false, features = [
     "hyper-rustls",
 ], optional = true }
 
+# Certificate key and request, created here so the key is on disk before the request
+# leaves (a lost answer would lose it otherwise). Same crate instant-acme already uses.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
+
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
-# Safe wrappers over getuid/geteuid for the owner checks (the crate forbids unsafe code).
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
+# Safe wrappers over getuid/geteuid for the owner checks (the crate forbids unsafe code), and
+# the flag that opens a file without following a link.
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Console",
+    "Win32_Foundation",
+    # Socket error codes that mean "out of descriptors or buffers", worth a retry.
+    "Win32_Networking_WinSock",
+] }
 
 [features]
 # Real SSH + TLS (SSH-over-TLS / mTLS / ACME) ENABLED BY DEFAULT.
 # For builds without russh/rustls (dependency diagnosis): `--no-default-features`.
 default = ["ssh-real", "tls"]
 # Enables real SSH stack via russh + aws-lc-rs.
-ssh-real = ["dep:russh", "dep:russh-sftp"]
+ssh-real = ["dep:russh", "dep:russh-sftp", "dep:tokio-util"]
 # Enables rustls 0.23.x (aws_lc_rs), SSH-over-TLS, mTLS client certs, ACME.
 tls = [
     "dep:rustls",
@@ -272,6 +295,7 @@ tls = [
     "dep:webpki-roots",
     "dep:rustls-pki-types",
     "dep:instant-acme",
+    "dep:rcgen",
 ]
 # Enables mimalloc as global allocator (useful for musl builds/performance).
 musl-allocator = ["dep:mimalloc"]

@@ -4,9 +4,9 @@
 > Copie receitas executáveis que resolvem problemas reais de agentes SSH multi-host.
 
 - Leia este documento em [Inglês (en)](COOKBOOK.md)
-- Linha de produto: 0.5.6
+- Linha de produto: 0.5.7
 - Toda receita segue as mesmas cinco partes: Problema, Solução, Explicação, Variantes e Veja também
-- Toda saída vem de uma execução no binário 0.5.6, com nomes de host e caminhos trocados por marcadores genéricos
+- Toda saída vem de uma execução real no binário 0.5.7, com nomes de host e caminhos trocados por marcadores genéricos, exceto a do `sudo-exec` com sucesso e a do `scripts/e2e_real_ssh.py`, que são da 0.5.6
 - `duration_ms`, `latency_ms` e `batch_run_id` variam entre execuções e `CONFIG_DIR` representa o seu diretório de configuração
 - Siglas: SSH (Secure Shell, shell seguro), CLI (interface de linha de comando), LLM (modelo de linguagem grande), XDG (diretórios base do X Desktop Group), TLS (Transport Layer Security, segurança da camada de transporte), mTLS (TLS mútuo), ACME (Automatic Certificate Management Environment, ambiente de gestão automática de certificados), SCP (cópia segura), SFTP (protocolo de transferência de arquivos sobre SSH) e TOFU (confiar no primeiro uso)
 - Molde a saída primeiro com `--select`, `--filter` e `--count-only` da própria CLI, as receitas usam `jaq` só para calcular ou testar um valor, e qualquer leitor de JSON serve
@@ -17,44 +17,46 @@
 ## Nota de latência
 - Espere operações locais de cadastro em menos de um segundo e uma conexão SSH a frio dominada pelo tempo de ida e volta da rede
 - Cinco execuções de `ssh-cli --version` levaram 25 ms no total no host de medição, então a partida do processo não é o custo
-- Prefira comandos de execução única a túneis quando uma única ação remota basta
+- Prefira comandos de execução única a um túnel quando uma só ação remota basta
 
 
 ## Referência de valores padrão
 - Porta padrão: 22
-- Tempo limite padrão: 60000 ms
+- Tempo limite padrão: 60000 ms, ou 120000 ms nos comandos ACME que usam a rede
 - `max_command_chars` padrão: 1000
 - `max_output_chars` padrão: 100000
 - Rastreamento padrão: error, com `-v` info, `-vv` debug e `-vvv` trace, restrito à crate, e `RUST_LOG` do ambiente ignorado
 - `--lock-wait-ms` padrão: 5000 ms, teto 300000 ms, e quem grava e espera mais que isso sai com 69
 - Senha vazia em list e show JSON: `null` (hosts só com chave)
 - Segredos não vazios em list e show mascaram como três asteriscos (`FIXED_MASK`)
-- Um export redigido os limpa: `password` é `""` e os segredos opcionais são `null`
+- Um export sem `--include-secrets` os apaga: `password` é `""` e os segredos opcionais são `null`
 - Telemetria: desligada
 - Segredos em repouso: cifrados quando existe uma primary-key, a primeira gravação de senha cria o `secrets.key`
 - Instalação: `cargo install ssh-cli --locked`
-- Cadeia de suprimentos: russh 0.65.1 e `cargo deny` com `yanked=deny` e `multiple-versions=deny`
+- Cadeia de suprimentos: russh 0.67.1 e `cargo deny` com `yanked=deny` e `multiple-versions=deny`
 - SCP: somente arquivos regulares, sem `-r` e sem diretórios
 - Árvores de diretórios e operações no sistema de arquivos remoto usam `sftp` (`--recursive`, `ls`, `mkdir`)
 - Sufixo parcial do download SCP: `.ssh-cli.partial`
 - O JSON de sucesso do SCP traz `event: "scp-transfer"` e o campo `mtime_preserved`
-- Protocolo do SCP: use a 0.4.0 ou mais nova e prefira a linha de produto 0.5.6, nunca a 0.3.9, cujo SCP era inoperante
+- Protocolo do SCP: use a 0.4.0 ou mais nova e prefira a linha de produto 0.5.7, nunca a 0.3.9, cujo SCP era inoperante
 - SFTP: prefira a 0.5.3 ou mais nova (integridade de upload G1) e verifique o destino com `sha256sum`
-- O corpo de `ssh-cli vps export` segue o formato resolvido: JSON em qualquer stdout não TTY e TOML somente com `--output-format text`
+- O corpo de `ssh-cli vps export` segue o formato resolvido: JSON em qualquer stdout não TTY e TOML somente com `--output-format text` e sem `--json`, que sempre vence
 - Formato gravado dos hosts: schema v3 com chaves em inglês, as leituras ainda aceitam os apelidos legados em português
 - Nomes de host: letras ASCII, dígitos, ponto, hífen e sublinhado, começando por letra ou dígito, de 1 a 255 bytes
-- O prazo do tunnel depois do bind sai com 0 após `tunnel_listening` (TUN-002) e um tempo limite estourado antes do bind sai com 74
-- Um tunnel encerrado por SIGINT sai com 130 e por SIGTERM sai com 143, com `reason` igual a `signal` no `tunnel_closed`
-- `--bind` padrão do tunnel: `127.0.0.1`
+- O prazo do túnel depois do bind sai com 0 após `tunnel_listening` (TUN-002) e um tempo limite estourado antes do bind sai com 74
+- Um túnel encerrado por SIGINT sai com 130, por SIGTERM com 143 e, só no Linux, por SIGHUP com 129, com `reason` igual a `signal` no `tunnel_closed`
+- `--bind` padrão do túnel: `127.0.0.1`
 - As flags de segredos são só CLI e XDG: `--allow-plaintext-secrets`, `--secrets-key-file` e `--use-keyring`
 - Validação permanente do ACME como `invalidContact` sai com 64, não repita como 74
 - Só `ssh-cli vps add --timeout` abaixo de 1000 ms avisa no stderr, enquanto `ssh-cli vps edit`, `ssh-cli exec` e `ssh-cli health-check` o aceitam em silêncio
 - Uma senha no argv avisa no stderr, prefira as flags `--*-stdin`
-- `SSH_CLI_SECRETS_KEY` e `SSH_CLI_SECRETS_KEY_FILE` são recusadas com exit 64, e as outras variáveis `SSH_CLI_*` são ignoradas
+- `SSH_CLI_SECRETS_KEY` e `SSH_CLI_SECRETS_KEY_FILE` nunca são usadas como chave, e um comando que carrega a primary-key sai com 64 enquanto uma delas estiver definida, a menos que `--secrets-key-file` informe a chave
+- Com uma delas definida, o `ssh-cli vps path` funciona normalmente, e também o `ssh-cli vps list` e o `ssh-cli exec` em um cadastro sem segredo guardado
+- As outras variáveis `SSH_CLI_*` são ignoradas
 - Eventos de sucesso: `vps-added`, `vps-edited`, `vps-renamed`, `vps-removed`, `vps-connected` e `vps-import`
 - A primeira gravação de segredo pode definir `secrets_key_auto_created: true` no mesmo documento `vps-added`
 - Os números G das próximas três linhas são os identificadores da seção 0.5.3 do `CHANGELOG.md`
-- Notas de correção: G1 integridade do upload SFTP, G2 e G14 verbosidade graduada restrita à crate, G3 SETSTAT com `atime` e `mtime` juntos, G4 `set_metadata` que falha fechado
+- Notas de correção: G1 integridade do upload SFTP, G2 e G14 verbosidade graduada restrita à crate, G3 SETSTAT com `atime` e `mtime` juntos, G4 falha de `set_metadata` que interrompe a cópia
 - G5 e G17 mantêm `results.len() == input.len()` no cancelamento, G8 um objeto JSON por `ssh-cli exec`, G9 `sync_data` antes do rename, G15 checksum como prova
 - G12 e G19 mascaram bits de permissão por direção com `SFTP_PERM_MASK` (`0o7777`) no upload e `SFTP_PERM_MASK_UNTRUSTED` (`0o0777`) no download (A3)
 - G18 expõe falhas de `set_permissions` no download SFTP, G6 e G11 tratam só de isolamento de testes
@@ -90,7 +92,7 @@
 | `ssh-cli sftp rm` | Como gerenciar caminhos remotos via SFTP |
 | `ssh-cli sftp stat` | Como gerenciar caminhos remotos via SFTP |
 | `ssh-cli sftp rename` | Como gerenciar caminhos remotos via SFTP |
-| `ssh-cli tunnel` | Como abrir um tunnel com prazo |
+| `ssh-cli tunnel` | Como abrir um túnel com prazo |
 | `ssh-cli health-check` | Como sondar conectividade com health-check |
 | `ssh-cli secrets status` | Como inicializar a cifragem com primary-key |
 | `ssh-cli secrets init` | Como inicializar a cifragem com primary-key |
@@ -119,7 +121,7 @@
 ## Como inicializar a cifragem com primary-key
 
 ### Problema
-- Os segredos ficam em texto puro no disco até existir uma primary-key
+- Você quer que a primary-key exista antes de guardar o primeiro segredo
 
 ### Solução
 
@@ -132,20 +134,21 @@ ssh-cli secrets status --json
 - Saída esperada das três chamadas, em ordem, em um diretório de configuração novo
 
 ```json
-{"at_rest":"plaintext","encryption_active":false,"key_file":"CONFIG_DIR/secrets.key","key_source":"none","plaintext_opt_out":false}
+{"at_rest":"encrypted","encryption_active":false,"key_file":"CONFIG_DIR/secrets.key","key_source":"none","plaintext_opt_out":false}
 {"ok":true,"event":"secrets-init","force":false,"key_file":"CONFIG_DIR/secrets.key","key_source":"xdg_file","reencrypted_hosts":0}
 {"at_rest":"encrypted","encryption_active":true,"key_file":"CONFIG_DIR/secrets.key","key_source":"xdg_file","plaintext_opt_out":false}
 ```
 
 ### Explicação
 - A chave nunca é impressa, o JSON só nomeia o arquivo e a origem
-- Um segundo `ssh-cli secrets init` sai com 64 com `profile already has a primary-key in CONFIG_DIR/secrets.key; use --force to rotate it`
+- Um segundo `ssh-cli secrets init` sai com 64 e a mensagem `profile already has a primary-key in CONFIG_DIR/secrets.key; use --force to rotate it`
 - A primeira gravação de senha cria a chave sozinha e imprime `secrets_key_auto_created: true`
 
 ### Variantes
 - Aponte para o seu arquivo de chave com `ssh-cli --secrets-key-file /path/to/key secrets status --json`, que informa `key_source` igual a `file`
 - Use o cofre de chaves do SO com `ssh-cli --use-keyring secrets init --json` ou `ssh-cli secrets init --keyring --json`, os dois chegam ao mesmo cofre
 - Um cofre que não responde faz o `ssh-cli secrets init --keyring` sair com 69 em vez de reportar sucesso
+- Com segredos cifrados e nenhuma chave no perfil, um cofre que respondeu sem a chave dá exit 65 e um que não respondeu dá exit 69, e em nenhum dos casos nasce uma segunda chave
 - A chave é resolvida nesta ordem: `--secrets-key-file`, o cofre sob `--use-keyring`, o `secrets.key` no diretório de configuração e por fim uma chave gravada por um `ssh-cli secrets init --keyring` anterior
 - Com uma chave já no arquivo ou no cofre, `ssh-cli secrets init --keyring` sem `--force` sai com 64, e com `--force` aposenta a fonte antiga para o perfil manter uma só primary-key
 - Mantenha texto puro só para testes com `--allow-plaintext-secrets`
@@ -178,7 +181,7 @@ vps connect exec sudo-exec su-exec scp sftp tunnel health-check secrets completi
 ### Explicação
 - `ssh-cli schema` imprime o catálogo como o evento `schema-catalog` e `ssh-cli schema <name>` imprime um documento de schema
 - `ssh-cli commands --json` imprime a árvore inteira com `id`, `long`, `short`, `value_name`, `required`, `repeatable`, `takes_value` e `hidden` de cada argumento
-- `ssh-cli doctor --json` é o alias raiz de `ssh-cli vps doctor` e reporta caminhos, modo de segredos e o diretório de configuração
+- `ssh-cli doctor --json` é o apelido do `ssh-cli vps doctor` na raiz e informa os caminhos, o modo de segredos e o diretório de configuração
 
 ### Variantes
 - Leia a lista de argumentos de um comando com `ssh-cli commands --json | jaq '[.. | objects | select(.name? == "rename")] | .[0].args'`
@@ -217,7 +220,7 @@ printf '%s' 'demo-password-not-real' | ssh-cli vps add \
 - `ssh-cli vps show prod --json` imprime a senha como três asteriscos, nunca o texto puro
 
 ### Variantes
-- Registre pelo agente com `ssh-cli vps add --name lab --host 203.0.113.10 --user ubuntu --use-agent`
+- Registre pelo agente com `ssh-cli vps add --name lab --host 203.0.113.10 --user ubuntu --use-agent --agent-socket "$SSH_AUTH_SOCK"`, porque no Unix um host guardado sem o socket não conecta
 - Leia a senha de um arquivo com `ssh-cli vps add ... --password-stdin < pw-file`
 
 ### Veja também
@@ -238,7 +241,7 @@ ssh-cli vps show edge --json
 
 ```json
 {"ok":true,"event":"vps-added","name":"edge","secrets_key_auto_created":false}
-{"name":"edge","host":"edge.example.com","port":22,"user":"ubuntu","password":null,"key_path":"/home/you/.ssh/id_ed25519","key_passphrase":null,"sudo_password":null,"su_password":null,"timeout_ms":60000,"max_command_chars":1000,"max_output_chars":100000,"disable_sudo":false,"schema_version":3,"added_at":"2026-10-19T22:16:38.513594758+00:00"}
+{"name":"edge","host":"edge.example.com","port":22,"user":"ubuntu","password":null,"key_path":"/home/you/.ssh/id_ed25519","key_passphrase":null,"sudo_password":null,"su_password":null,"timeout_ms":60000,"max_command_chars":1000,"max_output_chars":100000,"disable_sudo":false,"schema_version":3,"added_at":"2026-12-24T05:17:14.051277865+00:00"}
 ```
 
 ### Explicação
@@ -249,7 +252,7 @@ ssh-cli vps show edge --json
 ### Variantes
 - No modo texto `ssh-cli vps list --output-format text` imprime `(not set)` na coluna PASSWORD de um host sem senha e três asteriscos de um host que tem senha
 - As colunas do texto se ajustam à célula mais larga, então um nome de usuário longo nunca desloca a coluna PASSWORD
-- Sonde logo após registrar com `ssh-cli vps add ... --check`
+- Sonde logo após registrar com `ssh-cli vps add ... --check`, e quando a sonda falha o host continua registrado, então repita com `ssh-cli health-check` e não com o registro
 - Agrupe hosts com `--tag prod --tag edge` e alcance-os depois com `--tags`
 
 ### Veja também
@@ -259,7 +262,7 @@ ssh-cli vps show edge --json
 ## Como executar um comando remoto com JSON
 
 ### Problema
-- Você quer uma resposta interpretável de um comando remoto, não prosa de terminal
+- Você quer que um programa consiga ler a resposta de um comando remoto, não texto solto de terminal
 
 ### Solução
 
@@ -268,17 +271,26 @@ ssh-cli exec prod "echo hi" --json
 ```
 
 ```json
-{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"hi\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":112}
+{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"hi\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":5}
 ```
 
 ### Explicação
 - Uma chamada sem `--step` imprime exatamente um objeto JSON (G8), nunca vários eventos
 - `exit_code` é o exit code remoto, e quando o comando remoto falha a CLI sai com 1, mantém este objeto no stdout e imprime um envelope `command_failed` com `remote_exit_code` no stderr
-- O stdout e o stderr remotos ficam crus por desenho, o escape do modo texto não os toca
+- O stdout e o stderr remotos não são escapados, nem no modo texto
+- Quando a saída tem bytes que não são UTF-8 válido, o objeto também traz `stdout_base64` ou `stderr_base64` com os bytes exatos
+- O texto do comando vai ao servidor como você o escreveu, sem o embrulho `sh -c`
+- Em um timeout a CLI encerra o comando remoto, e um erro com `remote_process_may_be_running: true` significa conferir o servidor antes de repetir
+- Um comando que começou e foi cortado pelo prazo ou por um sinal sai sempre com `retryable` false, mesmo com o fim confirmado, porque parte do trabalho pode estar feita
+- Um processo solto com `setsid -f`, ou um que o servidor esconde da lista, pode continuar vivo sem esse aviso
+- A saída produzida antes do timeout ainda vem neste objeto, com `exit_code` `null`, e com `truncated_stdout` e `truncated_stderr` `true` a menos que o servidor já tivesse avisado o fim da saída
+- Um comando que termina sem código de saída, como em um equipamento que nunca envia um, sai com 74, `error_code` `exit_status_missing` e `retryable` false. A saída dele ainda vem neste objeto, então confira o efeito dele antes de repetir
 
 ### Variantes
 - Acrescente passos na mesma sessão com `ssh-cli exec prod "echo one" --step "echo two" --json`, que imprime um objeto por passo com `step` e `command`
-- Anote o histórico remoto com `--description "bootstrap"`
+- Anote o histórico remoto com `--description "bootstrap"`, um comentário em uma linha própria antes do comando que não é enviado a um servidor OpenSSH do Windows
+- Dê mais tempo a um comando lento com `ssh-cli exec prod "make build" --timeout 600000 --json`, em milissegundos, só para aquela chamada
+- Experimente outro login em uma chamada com `ssh-cli exec prod "id" --key ~/.ssh/id_ed25519 --json`, uma chave recusada então falha em vez de cair na senha guardada
 
 ### Veja também
 - Fan-out de frota abaixo e [AGENTS.pt-BR.md](AGENTS.pt-BR.md)
@@ -302,11 +314,19 @@ ssh-cli exec --use-active "uptime" --json
 {"exit_code":66,"error_code":"no_active_vps","message":"no active vps; run 'ssh-cli connect <NAME>' first","error_class":"permanent","retryable":false,"suggestion":"fix CLI arguments, registry state, or schema; do not retry unchanged"}
 ```
 
-- Depois de `ssh-cli connect prod`, o marcador só é alcançável por `--use-active` e o objeto diz isso
+- O `ssh-cli connect` grava o marcador, só o `--use-active` o alcança, e o objeto diz isso
+
+```bash
+ssh-cli connect prod --json
+ssh-cli exec --use-active "echo hi" --json
+```
 
 ```json
-{"target_resolved":"prod","target_source":"active_marker","host_resolved":"prod","host_source":"active_marker","active_fallback":true,"stdout":"hi\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":110}
+{"ok":true,"event":"vps-connected","name":"prod"}
+{"target_resolved":"prod","target_source":"active_marker","host_resolved":"prod","host_source":"active_marker","active_fallback":true,"stdout":"hi\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":5}
 ```
+
+- Um script pode conferir o alvo antes de confiar no resultado
 
 ```bash
 out=$(ssh-cli exec prod "systemctl restart nginx" --json); ec=$?
@@ -325,12 +345,12 @@ ssh-cli exec prod --step "systemctl restart nginx" --json
 ```
 
 ### Explicação
-- `target_resolved` e `target_source` são os campos canônicos e `host_resolved` e `host_source` são seus aliases de leitura da 0.5.5
+- `target_resolved` e `target_source` são os campos canônicos, e `host_resolved` e `host_source` são os apelidos de leitura deles, da 0.5.5
 - `target_source` é `argv`, `active_marker` ou `selector`, então uma comparação de string prova onde a mutação caiu
 - A divisão é estável na CLI: 64 significa nenhum alvo designado e 66 significa que o alvo designado não existe
 
 ### Variantes
-- Pergunte qual host um comando ambiente atingiria com `ssh-cli doctor --json | jaq -r '.local.active_vps // "none"'`
+- Pergunte qual host o `--use-active` atingiria com `ssh-cli doctor --json | jaq -r '.local.active_vps // "none"'`
 - Escolha vários hosts de forma explícita com `--all`, `--hosts a,b` ou `--tags prod`
 
 ### Veja também
@@ -364,14 +384,21 @@ ssh-cli --disable-sudo sudo-exec prod id --json
 
 ### Explicação
 - O comando é empacotado com um `sh -c` seguro, então metacaracteres ficam dentro do shell remoto
+- Em um servidor que se identifica como OpenSSH do Windows esta receita é recusada com exit 64, antes de a senha do sudo ser enviada
 - A senha do sudo vem do registro do host, defina-a com `--sudo-password-stdin`, ou com `--sudo-password VALUE` e o aviso no stderr sobre o argv
+- A senha só vai depois de uma marca que o servidor imprime, então um comando forçado que ignora o comando pedido nunca a recebe, e a chamada sai com 74 e `remote_refused` ou `ssh_timeout`. Um comando forçado que grava a entrada e repassa o comando ainda a recebe
+- Quando o `sudo` pede senha e essa marca só chega depois do prazo, o comando não roda mas o `sudo` conta uma falha de login, mesmo com a senha certa. Aumente o `--timeout` antes de repetir
+- Uma senha errada pode contar como duas falhas de login na conta, então corrija-a antes de repetir a chamada
+- Uma regra do `sudoers` com o texto exato do comando precisa incluir o prefixo `exec </dev/null; `, que a CLI acrescenta quando envia uma senha, e também a linha de comentário do `--description`
 - Prefira `ssh-cli sudo-exec` a um `sudo` cru dentro do `ssh-cli exec`, para o empacotamento e a política valerem
+- Um timeout encerra os processos do `ssh-cli sudo-exec` em servidor OpenSSH em Unix, mas um comando sob um `sudo` cru dentro do `ssh-cli exec` pode sobrar se ignorar o TERM
 
 ### Variantes
 - Instale um pacote do mesmo jeito com `ssh-cli sudo-exec prod "apt-get update && apt-get install -y curl" --description "bootstrap curl" --json`
 - Rode em uma frota com `ssh-cli sudo-exec --tags prod 'systemctl restart nginx' --json`
 - Bloqueie a elevação por host com `ssh-cli vps edit prod --disable-sudo` e libere com `--enable-sudo`
-- Remova a senha do sudo guardada com `ssh-cli vps edit prod --clear-sudo-password --json`, `updated` é `["sudo_password"]`
+- Passe a senha do sudo em uma chamada só com `printf '%s' "$PASS" | ssh-cli sudo-exec prod "id" --sudo-password-stdin --json`, e em uma frota ela vai para todo host da chamada
+- Remova a senha do sudo guardada com `ssh-cli vps edit prod --clear-sudo-password --json`, `updated` é `["sudo_password"]`, e faça isso quando o servidor não pede senha, porque o `log_input` no `sudoers` poderia gravá-la
 
 ### Veja também
 - Desativar a elevação abaixo e [AGENTS.pt-BR.md](AGENTS.pt-BR.md)
@@ -403,6 +430,9 @@ ssh-cli su-exec prod "whoami" --json
 - A senha é selada em repouso como todo outro segredo
 - `updated` nomeia `su_password`, então o envelope prova o que mudou
 - Remova-a depois com `--clear-su-password`
+- A senha espera uma marca do servidor como na receita do sudo, mas aqui uma marca que chega tarde não conta falha de login
+- Em um servidor que se identifica como OpenSSH do Windows o `ssh-cli su-exec` é recusado com exit 64, antes de a senha do su ser enviada
+- O comando não lê a senha do su, mas os arquivos de login do root, como o `.bashrc`, e um comando forçado que grava a entrada e repassa o comando ainda conseguem
 
 ### Variantes
 - Defina-a direto com `--su-password` e aceite o aviso no stderr sobre o argv
@@ -456,7 +486,7 @@ ssh-cli exec prod "echo 123456789" --json
 
 ```json
 {"ok":true,"event":"vps-edited","host_resolved":"prod","host_source":"argv","name":"prod","target_resolved":"prod","target_source":"argv","updated":["max_output_chars"]}
-{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"12345","stderr":"","exit_code":0,"truncated_stdout":true,"truncated_stderr":false,"duration_ms":98}
+{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"12345","stderr":"","exit_code":0,"truncated_stdout":true,"truncated_stderr":false,"duration_ms":5}
 ```
 
 ### Explicação
@@ -467,10 +497,12 @@ ssh-cli exec prod "echo 123456789" --json
 ### Variantes
 - Restaure o padrão com `ssh-cli vps edit prod --max-output-chars 100000`
 - Limite a resposta inteira de uma frota com `ssh-cli exec --all 'dmesg' --json --max-output-bytes 65536`
-- O alias legado `--max-chars` grava o mesmo campo de `--max-command-chars`, então `ssh-cli vps edit prod --max-chars 200` limita o tamanho do comando, não o da saída
-- Corte campos de texto com `--truncate-content`, e cale a linha humana com `--quiet` ou `--no-color` para sobrar só o payload
+- O apelido legado `--max-chars` grava o mesmo campo de `--max-command-chars`, então `ssh-cli vps edit prod --max-chars 200` limita o tamanho do comando, não o da saída
+- No modo texto, silencie a saída humana com `--quiet` e tire as cores com `--no-color`
 - Suba o nível de diagnóstico com `--verbose` (`-v` info, `-vv` debug, `-vvv` trace) quando o payload não explicar um limite
-- Anexe um nome TLS a um host com `ssh-cli vps edit web1 --tls-sni web1.internal`, e o handshake usa o nome do certificado em vez do endereço discado
+- Anexe um nome TLS a um host com `ssh-cli vps edit web1 --tls --tls-sni ssh.example.com`, e o handshake usa o nome do certificado em vez do endereço discado, porque `--tls-sni` sozinho sai 64 com o TLS desligado
+- Para um nome interno assinado pela sua própria CA, acrescente também a CA com `ssh-cli vps edit web1 --tls --tls-sni web1.internal --tls-ca ./internal-ca.pem`, porque só CAs públicas são confiáveis por padrão
+- Essa CA toma o lugar das públicas naquele host, e `ssh-cli vps edit web1 --no-tls-ca` volta para elas
 
 ### Veja também
 - Reduzir o payload de um agente abaixo e [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -490,19 +522,20 @@ ssh-cli health-check down1 --json
 ```
 
 ```json
-{"name":"prod","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","status":"ok","latency_ms":39}
-{"name":"prod","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","status":"ok","latency_ms":41}
-{"exit_code":74,"error_code":"connection_failed","message":"ssh connection failed: TCP dial failed for 127.0.0.1:22999: Connection refused (os error 111)","error_class":"transient","retryable":true,"suggestion":"retry at most twice with exponential full-jitter backoff (exit 74)"}
+{"name":"prod","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","status":"ok","latency_ms":38}
+{"name":"prod","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","status":"ok","latency_ms":38}
+{"exit_code":74,"error_code":"connection_failed","message":"ssh connection failed: TCP dial failed for 127.0.0.1:22999: Connection refused (os error 111)","error_class":"transient","retryable":true,"suggestion":"check the host and the port; if the server expects TLS there, run `vps edit NAME --tls`, with --tls-client-cert and --tls-client-key if it requires mTLS; otherwise retry at most twice with exponential full-jitter backoff (exit 74)","target_resolved":"down1","target_source":"argv","host_resolved":"down1","host_source":"argv","active_fallback":false}
 ```
 
 ### Explicação
 - `--timeout` é em milissegundos, e o `health-check` aceita um valor abaixo de 1000 sem aviso, só `ssh-cli vps add --timeout` avisa
-- Um host morto sai com 74 com `retryable: true`, repita no máximo duas vezes com backoff
+- Um host fora do ar sai com 74 e `retryable: true`, repita no máximo duas vezes e com espera crescente entre elas
 - `ssh-cli health-check` aceita as mesmas substituições de autenticação do `ssh-cli exec`
 
 ### Variantes
 - Sobrescreva a autenticação com `printf '%s' "$PASS" | ssh-cli health-check prod --json --password-stdin`
 - Use uma chave com `ssh-cli health-check prod --json --key ~/.ssh/id_ed25519` e `--key-passphrase-stdin` quando ela é cifrada
+- Sonde o host que o `ssh-cli connect` gravou com `ssh-cli health-check --use-active --json`
 
 ### Veja também
 - Sondas de frota abaixo e [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -511,7 +544,7 @@ ssh-cli health-check down1 --json
 ## Como rodar trabalho de frota em todos os hosts registrados
 
 ### Problema
-- Criar um processo da CLI por host desperdiça tempo de relógio em idas e voltas SSH
+- Criar um processo da CLI por host desperdiça tempo de espera em idas e voltas SSH
 
 ### Solução
 
@@ -526,35 +559,39 @@ ssh-cli vps doctor --probe-ssh --json
 - Saída esperada do `ssh-cli health-check --all`, o envelope de lote traz `max_concurrency` e uma entrada de `results` por host
 
 ```json
-{"event":"health-check-batch","batch_run_id":"00000000-0000-7000-8000-000000000000","max_concurrency":8,"results":[{"name":"web1","status":"ok","latency_ms":38},{"name":"web2","status":"ok","latency_ms":41}]}
+{"event":"health-check-batch","batch_run_id":"00000000-0000-7000-8000-000000000000","max_concurrency":8,"results":[{"name":"web1","status":"ok","latency_ms":52},{"name":"web2","status":"ok","latency_ms":52}]}
 ```
 
 - Saída esperada do `ssh-cli exec --tags`, só aparecem os hosts que carregam uma tag listada
 
 ```json
-{"event":"exec-batch","batch_run_id":"00000000-0000-7000-8000-000000000000","max_concurrency":64,"results":[{"name":"web2","ok":true,"exit_code":0,"stdout":"hi\n","stderr":"","duration_ms":147}]}
+{"event":"exec-batch","batch_run_id":"00000000-0000-7000-8000-000000000000","max_concurrency":64,"results":[{"name":"web2","ok":true,"exit_code":0,"stdout":"hi\n","stderr":"","duration_ms":42}]}
 ```
 
-- Com um host fora do ar, o lote ainda chega ao stdout, depois a chamada sai com 1 e imprime um envelope `partial_failure` de classe `partial` no stderr
+- Com hosts fora do ar, o lote ainda chega ao stdout, depois a chamada sai com 1 e imprime um envelope `partial_failure` de classe `partial` no stderr
 
 ```json
-{"event":"health-check-batch","batch_run_id":"00000000-0000-7000-8000-000000000000","max_concurrency":64,"results":[{"name":"down1","status":"error","latency_ms":0,"error":"ssh connection failed: TCP dial failed for 127.0.0.1:22999: Connection refused (os error 111)"},{"name":"web1","status":"ok","latency_ms":37}]}
-{"exit_code":1,"error_code":"partial_failure","message":"1/2 hosts failed during health-check","error_class":"partial","retryable":false}
+{"event":"health-check-batch","batch_run_id":"00000000-0000-7000-8000-000000000000","max_concurrency":64,"results":[{"name":"down1","status":"error","latency_ms":0,"error":"ssh connection failed: TCP dial failed for 127.0.0.1:22999: Connection refused (os error 111)","error_code":"connection_failed","retryable":true},{"name":"down2","status":"error","latency_ms":0,"error":"ssh connection failed: TCP dial failed for 127.0.0.1:22999: Connection refused (os error 111)","error_code":"connection_failed","retryable":true}]}
+{"exit_code":1,"error_code":"partial_failure","message":"2/2 hosts failed during health-check","error_class":"partial","retryable":false,"suggestion":"repeat only the rows with retryable true; the others need a fix first"}
 ```
 
 ### Explicação
-- `--all`, `--hosts` e `--tags` são mutuamente exclusivos e o clap rejeita qualquer par com exit 2
+- `--all`, `--hosts` e `--tags` não podem ser usadas juntas e o clap recusa qualquer par com exit 2
 - `--tags` funciona só em `ssh-cli exec`, `ssh-cli sudo-exec` e `ssh-cli su-exec`, as tags vêm de `ssh-cli vps add --tag prod --tag edge`
-- Um registro vazio com `--all` sai com 64, um nome desconhecido em `--hosts` sai com 64 com `unknown host(s) for --hosts`
-- Um host com falha nunca aborta os irmãos e a chamada sai com 1 com um envelope `partial_failure` no stderr
+- Um cadastro vazio com `--all` sai com 64, e um nome desconhecido em `--hosts` sai com 64 e `unknown host(s) for --hosts`
+- Um host com falha nunca interrompe os outros, e a chamada sai com 1 e um envelope `partial_failure` no stderr
+- Cada host que falha traz `error_code` e `retryable` ao lado de `error`, então repita com `--hosts` só os que têm `retryable` true
+- Com `--fail-fast` um host que nem começou tem `error_code` `not_attempted` e `retryable` true
+- No modo texto o erro de cada host segue o idioma escolhido, como em `ssh-cli --lang pt-BR --output-format text exec --all "uptime"`, enquanto o JSON continua em inglês
 - `ssh-cli tunnel` continua de um host só, vários hosts significam várias invocações
 
 ### Variantes
 - Baixe de todos os hosts com `ssh-cli scp download --all /var/log/app.log ./app.log --json`, o caminho local vira prefixo e o arquivo cai como `./app.log.<vps>`
 - Envie vários arquivos com `ssh-cli scp upload --all --src f1 --src f2 --dest /tmp/dir --json`, `--dest` é sempre um diretório que já precisa existir no lado remoto, e os resultados se chamam `host:file`
 - Pare de admitir hosts novos depois da primeira falha com o global `--fail-fast`, as unidades já em execução terminam
-- Um host que nunca começou continua em `results` com `ok` false e `not attempted (fail-fast stopped admission)` no `ssh-cli exec`, medido com `--max-concurrency 1`
-- Os lotes de `ssh-cli scp` e `ssh-cli sftp` escrevem o mesmo estado como `not attempted (fan-out admission stopped)` no código-fonte, caso que este livro não reproduziu
+- Um host que nunca começou continua no `results` do JSON com `ok` false e `not attempted (fail-fast stopped admission)` no `ssh-cli exec`, medido com `--max-concurrency 1`
+- O JSON dos lotes de `ssh-cli scp`, `ssh-cli sftp` e `ssh-cli health-check` escreve o mesmo estado como `not attempted (fan-out admission stopped)`
+- Veja quais hosts têm uma tag antes de rodar neles com `ssh-cli vps list --tag prod --json`
 
 ### Veja também
 - Schemas de lote em [docs/schemas/README.md](schemas/README.md)
@@ -577,16 +614,16 @@ ssh-cli -vvv exec lab "true" --json
 - O nível padrão é error, então a primeira chamada imprime só o objeto JSON no stdout e nada no stderr
 
 ```json
-{"target_resolved":"lab","target_source":"argv","host_resolved":"lab","host_source":"argv","active_fallback":false,"stdout":"","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":90}
+{"target_resolved":"lab","target_source":"argv","host_resolved":"lab","host_source":"argv","active_fallback":false,"stdout":"","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":5}
 ```
 
 - Com `-v` o stdout continua igual e o stderr ganha estas linhas
 
 ```text
-2026-10-20T01:14:56.025174Z  INFO main ssh_cli::ssh::client_connect: starting SSH connection host=203.0.113.10 port=22 username=ubuntu timeout_ms=60000 has_key=true use_agent=false
-2026-10-20T01:14:56.062337Z  INFO main ssh_cli::ssh::client_connect: SSH authentication succeeded auth_method="publickey"
-2026-10-20T01:14:56.062357Z  INFO main ssh_cli::ssh::client_connect: SSH connection authenticated successfully
-2026-10-20T01:14:56.153055Z  INFO main ssh_cli::ssh::client::real: SSH session closed
+2026-12-24T05:24:25.154979Z  INFO main ssh_cli::ssh::client_connect: starting SSH connection host=203.0.113.10 port=22 username=ubuntu timeout_ms=60000 has_key=true use_agent=false
+2026-12-24T05:24:25.188284Z  INFO main ssh_cli::ssh::client_connect: SSH authentication succeeded auth_method="publickey"
+2026-12-24T05:24:25.188324Z  INFO main ssh_cli::ssh::client_connect: SSH connection authenticated successfully
+2026-12-24T05:24:25.193902Z  INFO main ssh_cli::ssh::client::real: SSH session closed
 ```
 
 ### Explicação
@@ -596,7 +633,7 @@ ssh-cli -vvv exec lab "true" --json
 
 ### Variantes
 - Silencie a saída humana de sucesso com `-q`
-- Recuse esperar por um humano com `ssh-cli vps list --json --no-input`, toda flag `--*-stdin` então sai com 64 com `--no-input forbids reading secrets from stdin; pass the value via flag or drop --no-input`
+- Recuse esperar por um humano com `ssh-cli vps list --json --no-input`, e então toda flag `--*-stdin` sai com 64 e `--no-input forbids reading secrets from stdin; pass the value via flag or drop --no-input`
 
 ### Veja também
 - Verbosidade em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -610,25 +647,26 @@ ssh-cli -vvv exec lab "true" --json
 ### Solução
 
 ```bash
-ssh-cli doctor --json | jaq -c '.local | {config_path,exists,hosts,permissions,schema_version,secrets_at_rest,secrets_key_source,telemetry,active_vps}'
+ssh-cli vps doctor --json | jaq -c '.local | {config_path,exists,hosts,permissions,schema_version,secrets_at_rest,secrets_key_source,telemetry,active_vps}'
 ssh-cli vps path --json
 ssh-cli secrets status --json
 ```
 
 ```json
-{"config_path":"CONFIG_DIR/config.toml","exists":true,"hosts":1,"permissions":"600","schema_version":3,"secrets_at_rest":"plaintext","secrets_key_source":"none","telemetry":false,"active_vps":"prod"}
+{"config_path":"CONFIG_DIR/config.toml","exists":true,"hosts":1,"permissions":"600","schema_version":3,"secrets_at_rest":"encrypted","secrets_key_source":"none","telemetry":false,"active_vps":"prod"}
 {"ok":true,"event":"vps-path","path":"CONFIG_DIR/config.toml"}
-{"at_rest":"plaintext","encryption_active":false,"key_file":"CONFIG_DIR/secrets.key","key_source":"none","plaintext_opt_out":false}
+{"at_rest":"encrypted","encryption_active":false,"key_file":"CONFIG_DIR/secrets.key","key_source":"none","plaintext_opt_out":false}
 ```
 
 ### Explicação
-- `ssh-cli doctor --json` imprime um documento com o evento `vps-doctor`, o objeto `local` e `ssh_probe` igual a `null` a menos que você passe `--probe-ssh`
+- `ssh-cli vps doctor --json` imprime um documento com o evento `vps-doctor`, o objeto `local` e `ssh_probe` igual a `null` a menos que você passe `--probe-ssh`, e `ssh-cli doctor` é o apelido dele na raiz
 - `permissions` descreve só o `config.toml`, o diretório de configuração tem campos próprios
 - O modo texto imprime os mesmos fatos, com as linhas `Config dir mode:`, `Config dir exposed:` e `Invalid host names:`
 
 ### Variantes
 - Acrescente a sonda SSH com `ssh-cli vps doctor --probe-ssh --hosts web1 --json`
-- `known_hosts.lock` e `lang` são criados 0600 sem janela antes do chmod
+- `known_hosts.lock` e `lang` já nascem 0600, sem nenhum momento com permissão mais aberta
+- No Linux e no macOS um `config.toml` que é um link seu continua link, e a gravação vai para o arquivo apontado. A gravação sai com 74 e não muda nada quando esse arquivo não aceita escrita ou é de outro usuário
 - Imprima só o caminho do arquivo de configuração com `ssh-cli vps path`, o evento é `vps-path`
 - Isole um laboratório com `--config-dir /tmp/lab/config.toml`, o pai `/tmp/lab` vira o diretório de configuração de todo arquivo vizinho
 - Leia os campos do diretório de configuração nas duas receitas sobre o diretório de configuração abaixo
@@ -701,7 +739,7 @@ ssh-cli secrets reencrypt --json
 
 ### Variantes
 - Pré-visualize com `ssh-cli secrets reencrypt --dry-run --json`, o plano nomeia `hosts` e `operation`
-- Recifre com um arquivo de chave que você escolheu com `ssh-cli --secrets-key-file /path/to/key secrets reencrypt`
+- Cifre um cadastro em texto claro com um arquivo de chave que você escolheu com `ssh-cli --secrets-key-file /path/to/key secrets reencrypt`, e um cadastro já cifrado precisa ali do arquivo da própria chave dele
 
 ### Veja também
 - A receita de inicialização acima, a receita de rotação de chave abaixo e [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -710,7 +748,7 @@ ssh-cli secrets reencrypt --json
 ## Como rotacionar a primary-key sem perder segredos
 
 ### Problema
-- Trocar a primary-key sem recifrar as senhas guardadas faz perdê-las em repouso
+- A primary-key precisa mudar e toda senha guardada precisa continuar legível, mesmo que a troca seja interrompida
 
 ### Solução
 
@@ -731,10 +769,15 @@ ssh-cli secrets status --json
 - A execução real imprime `reencrypted_hosts` com a contagem que recifrou, compare com o plano
 - Sem `--force` uma chave existente faz o `ssh-cli secrets init` sair com 64 e não mudar nada
 - O plano não grava nada, o arquivo de chave e o `config.toml` ficam como estavam
+- A chave nova fica em `secrets.key.next` até o `config.toml` ser salvo, então a todo momento existe uma chave que abre o cadastro, e nunca apague esse arquivo, porque depois de uma interrupção ele pode ser o único
+- Depois de uma interrupção o cadastro continua abrindo, mas a troca só termina quando você roda `secrets init --force` de novo, o que é seguro
+- Um export TOML cifrado com segredos feito antes da troca só abre com a chave antiga, então exporte de novo
 
 ### Variantes
-- Rotacione para o keyring do SO com `ssh-cli secrets init --force --keyring --json`, o plano imprime `keyring: true`
-- Rotacione sob um arquivo de chave que você escolheu com `ssh-cli --secrets-key-file /path/to/key secrets init --force --json`
+- Leve a chave para o cofre de chaves do SO com `ssh-cli secrets init --force --keyring --json`, o plano imprime `keyring: true`
+- Deixe de usar um arquivo de chave com `ssh-cli --secrets-key-file /path/to/key secrets init --force --json`, o arquivo só é lido como a chave antiga e a chave nova vai para o perfil
+- Toda troca de chave sai com 64 quando outro `.toml` da pasta de configuração está cifrado com a mesma chave, como um export cifrado, então antes mova-o para uma pasta própria com uma cópia do `secrets.key`
+- O `ssh-cli secrets init --force` sai 64 quando o `secrets.key` é um link, ou quando o `config.toml` é um link e a pasta do arquivo verdadeiro tem outra `secrets.key`, então ponha o próprio arquivo da chave no lugar do link dela, ou apague essa outra chave, e só depois faça a troca
 
 ### Veja também
 - A receita de recifragem acima e [AGENTS.pt-BR.md](AGENTS.pt-BR.md)
@@ -761,16 +804,19 @@ ssh-cli --config-dir /tmp/ssh-cli-copy vps import --file /tmp/hosts.redacted.tom
 ```
 
 ### Explicação
-- O corpo segue o formato resolvido: JSON em qualquer stdout não TTY, mesmo para um nome de arquivo `.toml`, e TOML somente com `--output-format text`
-- Um export redigido limpa todo segredo, `password` vira `""` e os segredos opcionais viram `null`, e um falso `sshcli-enc:` vazio nunca é gravado
+- O corpo segue o formato resolvido: JSON em qualquer stdout não TTY, mesmo para um nome de arquivo `.toml`, e TOML somente com `--output-format text` e sem `--json`, que sempre vence
+- Um export sem `--include-secrets` apaga todos os segredos, `password` vira `""` e os opcionais viram `null`, e um falso `sshcli-enc:` vazio nunca é gravado
 - Com `-o` a chamada imprime um envelope `vps-export` pequeno que nomeia o arquivo, sem `-o` ela imprime o envelope inteiro com os hosts no stdout
 - `replaced` lista os nomes ordenados que o import sobrescreveu e fica vazio no primeiro import
-- Um host de senha parece um export redigido, então o import sai com 64 a menos que você passe `--allow-incomplete` e depois o complete com `ssh-cli vps edit`
+- Um host de senha chega sem a senha, então o import sai com 64 a menos que você passe `--allow-incomplete` e depois o complete com `ssh-cli vps edit`
+- Mesmo com `--allow-incomplete`, o import sai com 64 quando trocaria um host existente e perderia uma credencial guardada, como a senha de sudo, ou as configurações de TLS dele
+- Ele também sai com 64 quando liberaria de novo o sudo em um host com `disable_sudo`, então rode antes `ssh-cli vps edit <NAME> --enable-sudo` se for isso que você quer
+- Um arquivo que traz outra forma de login é aceito, e troca a senha ou a chave guardada daquele host, então leia antes `replaces_existing` no plano do `--dry-run`
 
 ### Variantes
 - O import aceita TOML com chaves em inglês ou apelidos legados em português, ou um envelope JSON `vps-export`, e a chave do usuário é `username` no TOML (legado `usuario`) e `user` no JSON
 - Um host só com chave ou de agente faz a ida e volta completa, `use_agent` e `agent_socket` viajam no export
-- Um `--file` ausente, com ou sem `--dry-run`, sai com 66 com `error_code` `file_not_found`, `error_class` `permanent` e `retryable` false, então não repita
+- Um arquivo de `--file` que não existe, com ou sem `--dry-run`, sai com 66, `error_code` `file_not_found`, `error_class` `permanent` e `retryable` false, então não repita
 
 ### Veja também
 - Nomes inválidos no import abaixo e [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -790,7 +836,8 @@ ssh-cli --config-dir /tmp/ssh-cli-copy vps import --file hosts.json --dry-run --
 ssh-cli --config-dir /tmp/ssh-cli-copy vps import --file hosts.json --json
 ```
 
-- Saída esperada das quatro chamadas, em ordem, com o registro de `/tmp/ssh-cli-copy` vazio no começo
+- Este export não leva nenhum segredo, então as chamadas funcionam como mostrado para hosts que entram com chave ou pelo agente. Com um host que entra com senha, os três imports saem com 64 a menos que você acrescente `--allow-incomplete` em cada um
+- Saída esperada das quatro chamadas, em ordem, para um host só com chave e com o registro de `/tmp/ssh-cli-copy` vazio no começo
 
 ```json
 {"ok":true,"event":"vps-export","format":"json","include_secrets":false,"path":"hosts.json"}
@@ -802,12 +849,13 @@ ssh-cli --config-dir /tmp/ssh-cli-copy vps import --file hosts.json --json
 ### Explicação
 - `replaces_existing` é true quando o nome já está no registro de destino, esse campo e não a contagem `imported` decide se o import é seguro
 - `replaced` na execução real lista os nomes ordenados que foram sobrescritos, e fica vazio no primeiro import
-- `incomplete` é true para um host que parece um export redigido, o import sai com 64 para ele a menos que você passe `--allow-incomplete`
+- `incomplete` é true para um host que veio de um export sem segredos e ficou sem login, o import sai com 64 para ele a menos que você passe `--allow-incomplete`
 - O plano roda a mesma validação da execução real, então um nome inválido falha do mesmo jeito
 
 ### Variantes
 - Importe antes para um `--config-dir` descartável quando estiver em dúvida, o registro que importa nunca muda
-- Guarde uma cópia do registro de destino antes de sobrescrever com `ssh-cli vps export -o backup.json --json` na máquina de destino
+- Antes de sobrescrever, guarde uma cópia com as senhas do registro de destino com `ssh-cli --output-format text vps export --include-secrets -o backup.toml` na máquina de destino. Um export sem `--include-secrets` não serve de cópia, porque deixa todos os segredos de fora
+- Esse TOML mantém as senhas cifradas quando o registro está cifrado, e só a chave desse registro o abre. O mesmo export em JSON grava as senhas em texto claro
 
 ### Veja também
 - A receita de export e import acima e [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -831,22 +879,22 @@ ssh-cli vps export --include-secrets | cat
 ```
 
 ### Explicação
-- O arquivo de saída é criado com modo 0600
-- O pipe é recusado com exit 64 a menos que você o reconheça
+- O arquivo de saída é criado com modo 0600, e um corpo JSON leva as senhas em texto claro, mesmo com `-o x.toml`. Só o TOML de `--output-format text` as mantém cifradas quando o cadastro está cifrado
+- O pipe é recusado com exit 64 a menos que você aceite o risco com uma flag
 - Diretórios pais ausentes de `-o new/deep/e.json` são criados com modo 0700 e os existentes nunca são alterados
 
 ### Variantes
-- Reconheça o stdout só quando precisar mesmo dele com `--i-understand-secrets-on-stdout`
-- Prefira um export redigido mais um `--password-stdin` novo na máquina de destino
+- Aceite o stdout só quando precisar mesmo dele, com `--i-understand-secrets-on-stdout`
+- Prefira um export sem segredos mais um `--password-stdin` novo na máquina de destino, e apague um JSON em texto claro assim que o import terminar
 
 ### Veja também
-- A receita redigida acima e [AGENTS.pt-BR.md](AGENTS.pt-BR.md)
+- A receita sem segredos acima e [AGENTS.pt-BR.md](AGENTS.pt-BR.md)
 
 
-## Como abrir um tunnel com prazo
+## Como abrir um túnel com prazo
 
 ### Problema
-- Um forward sem prazo é um daemon e esta CLI não entrega um
+- Um túnel sem prazo vira um daemon, e esta CLI não deixa nenhum rodando
 
 ### Solução
 
@@ -856,18 +904,20 @@ ssh-cli tunnel prod 18080 127.0.0.1 8080 --timeout-ms 3000 --json
 
 ```json
 {"ok":true,"event":"tunnel_listening","vps":"prod","local_port":18080,"remote_host":"127.0.0.1","remote_port":8080,"timeout_ms":3000,"bind":"127.0.0.1","mode":"local"}
-{"ok":true,"event":"tunnel_closed","vps":"prod","reason":"deadline","bind":"127.0.0.1","local_port":18080,"forwards_served":0,"capacity_waits":0,"duration_ms":3001,"mode":"local"}
+{"ok":true,"event":"tunnel_closed","vps":"prod","reason":"deadline","bind":"127.0.0.1","local_port":18080,"forwards_served":0,"forwards_failed":0,"capacity_waits":0,"duration_ms":3000,"mode":"local"}
 ```
 
 ### Explicação
 - Espere o objeto `tunnel_listening` antes de usar a porta local (`docs/schemas/tunnel-listening.schema.json`)
-- `tunnel_closed` nomeia o `reason`, `forwards_served` e `capacity_waits`, e o fim por `deadline` sai com 0
-- Um SIGINT sai com 130 e um SIGTERM sai com 143, os dois com `reason` igual a `signal`
+- `tunnel_closed` nomeia o `reason`, `forwards_served`, `forwards_failed` e `capacity_waits`, e o fim por `deadline` sai com 0
+- `forwards_failed` conta as conexões aceitas que nunca chegaram ao destino, como uma porta fechada do outro lado
+- Um SIGINT sai com 130, um SIGTERM com 143 e, só no Linux, um SIGHUP com 129, todos com `reason` igual a `signal`
+- Uma conexão que morreu termina com `session_closed` e uma falha fatal de quem escuta com `accept_error`, os dois com `ok` false e exit 74
 - Um timeout antes do bind ainda sai com 74
 - O processo fica vivo até o prazo ou um sinal
 
 ### Variantes
-- Faça bind em outro endereço com `--bind 0.0.0.0 --i-accept-network-exposure`, um bind roteável é recusado sem o reconhecimento (G-TUN-R13) e a chamada sai com 64 com `--bind 0.0.0.0 exposes the forwarded service to the network; pass --i-accept-network-exposure to proceed`
+- Faça bind em outro endereço com `--bind 0.0.0.0 --i-accept-network-exposure`, um bind visível na rede é recusado sem essa confirmação (G-TUN-R13) e a chamada sai com 64 e `--bind 0.0.0.0 exposes the forwarded service to the network; pass --i-accept-network-exposure to proceed`
 - Autentique com `--password-stdin`, `--key`, `--key-passphrase` ou `--key-passphrase-stdin` como no `ssh-cli exec`
 
 ### Veja também
@@ -900,7 +950,7 @@ curl --socks5-hostname 127.0.0.1:1080 http://10.0.0.5:8080/health
 - Combine com `--max-concurrency` para limitar forwards simultâneos
 
 ### Veja também
-- Modos de tunnel em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
+- Modos de túnel em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
 
 
 ## Como encaminhar para um socket Unix remoto (--remote-socket)
@@ -927,10 +977,11 @@ docker -H tcp://127.0.0.1:2375 ps
 
 ### Variantes
 - O PostgreSQL usa a mesma forma com `ssh-cli tunnel db 15432 --remote-socket /var/run/postgresql/.s.PGSQL.5432 --timeout-ms 60000 --json`
-- Um cliente Windows funciona porque localmente só fala TCP, o servidor precisa suportar a extensão
+- O cliente não precisa de socket Unix local porque localmente só fala TCP, o servidor precisa suportar a extensão
+- Um cliente Windows não foi validado
 
 ### Veja também
-- Modos de tunnel em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
+- Modos de túnel em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
 
 
 ## Como deixar o servidor chamar de volta (--reverse)
@@ -955,10 +1006,10 @@ ssh-cli tunnel prod 8080 127.0.0.1 0 --reverse --timeout-ms 120000 --json
 ```
 
 ```json
-{"ok":true,"event":"tunnel_listening","vps":"prod","local_port":36423,"remote_host":"127.0.0.1","remote_port":8080,"timeout_ms":120000,"bind":"127.0.0.1","mode":"reverse"}
+{"ok":true,"event":"tunnel_listening","vps":"prod","local_port":38437,"remote_host":"127.0.0.1","remote_port":8080,"timeout_ms":120000,"bind":"127.0.0.1","mode":"reverse"}
 ```
 
-- Expor o lado do servidor exige o reconhecimento, porque essa é a ponta exposta
+- Expor o lado do servidor exige a confirmação, porque essa é a ponta exposta
 
 ```bash
 ssh-cli tunnel prod 8080 0.0.0.0 9000 --reverse --i-accept-network-exposure --timeout-ms 120000 --json
@@ -968,14 +1019,15 @@ ssh-cli tunnel prod 8080 0.0.0.0 9000 --reverse --i-accept-network-exposure --ti
 - O servidor escuta e entrega cada conexão na sua porta local (G-TUN-R01)
 - Sob `--reverse` o evento é lido do ponto de vista do servidor: `bind` e `local_port` são onde o servidor escuta, `remote_host` e `remote_port` são o seu destino local de entrega
 - `AllowTcpForwarding` e `GatewayPorts` do servidor ainda decidem se o bind é permitido
+- Um túnel pedido em loopback recusa conexões de fora, mesmo quando `GatewayPorts yes` faz o servidor escutar na rede
 - `--bind` é aceita e depois ignorada sob `--reverse`, defina o endereço do servidor por `<remote_host>`
 
 ### Variantes
 - Um forward local não aceita `REMOTE_PORT` 0, não haveria nada para conectar, enquanto `LOCAL_PORT` 0 pede ao sistema uma porta livre
-- Um bind do lado do servidor fora do loopback sem o reconhecimento sai com 64 com uma mensagem que pede `--i-accept-network-exposure`
+- Um bind do lado do servidor fora do loopback sem a confirmação sai com 64 e uma mensagem que pede `--i-accept-network-exposure`
 
 ### Veja também
-- Modos de tunnel em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
+- Modos de túnel em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
 
 
 ## Como reduzir o payload de um agente antes de ele ser escrito
@@ -1014,12 +1066,12 @@ Invalid argument: invalid --filter `nameprod`: expected key=value, key!=value or
 - Escolha campos da resposta de uma frota com `ssh-cli exec --all 'echo a' --json --select name,stdout`, já que `--select results` devolveria objetos vazios
 - `--fields` é apelido de `--select`, então `ssh-cli vps show prod --json --fields name,host --count-only` imprime `{"agent_shape":{"ignored":["--count-only"],"selected":["name","host"]},"host":"prod.example.com","name":"prod"}`
 - O array puro de `ssh-cli vps list` não tem espaço para `agent_shape`, então `ssh-cli vps list --json --select name --limit 1` escreve `{"dropped":1,"event":"agent-shape","input_count":2,"output_count":1}` no stderr, e o `--quiet` suprime essa linha
-- Um erro de uso do clap (exit 2) e um `--filter` malformado (exit 64) imprimem texto puro no stderr mesmo com `--json`, só erros de execução trazem o envelope JSON, e o texto puro segue o idioma da interface (`Argumento inválido:` em pt-BR)
+- Um erro de uso do clap (exit 2) e um `--filter` malformado (exit 64) imprimem texto puro no stderr mesmo com `--json`, só erros de execução trazem o envelope JSON, e o texto do clap é sempre em inglês, enquanto o do `--filter` segue o idioma da interface (`Argumento inválido:` em pt-BR)
 - Limite o envelope com `--max-output-bytes 65536`, ele descarta registros finais e nunca corta o texto JSON
-- Uma chave vazia como `--filter =prod` sai com 64 com `invalid --filter: empty key`, enquanto `--filter name~~prod` é válido, sai com 0 e aqui não casa nada
-- Um leitor que fecha o pipe antes de uma saída grande terminar, como `ssh-cli completions bash | head -c 5`, faz a CLI sair com 141 com a saída incompleta, leia em `${PIPESTATUS[0]}` e nunca repita
+- Uma chave vazia como `--filter =prod` sai com 64 e `invalid --filter: empty key`, enquanto `--filter name~~prod` é válido, sai com 0 e aqui não casa com nada
+- Um leitor que fecha o pipe antes de uma saída grande terminar, como `ssh-cli completions bash | head -c 5`, faz a CLI sair com 141 e a saída incompleta, leia o código em `${PIPESTATUS[0]}` e nunca repita
 - Um JSON pequeno como `ssh-cli vps list --json | head -c 5` termina de escrever antes de o leitor fechar e sai com 0, então não prova nada sobre o 141
-- O exit 141 vale tanto para stdout fechado quanto para stderr fechado
+- O exit 141 é só do stdout: com o stderr fechado a chamada mantém o código de saída dela
 
 ### Veja também
 - Redução de payload em [AGENTS.pt-BR.md](AGENTS.pt-BR.md)
@@ -1044,7 +1096,7 @@ printf '%s' 'demo-password-not-real' | ssh-cli vps edit web1 --password-stdin --
 {"ok":true,"event":"vps-edited","host_resolved":"web1","host_source":"argv","name":"web1","target_resolved":"web1","target_source":"argv","updated":["password","key_path"]}
 ```
 
-- Flags conflitantes são pegas pelo clap antes de qualquer trabalho, exit 2, e a primeira linha do erro em texto puro é mostrada
+- O clap recusa flags que não combinam antes de qualquer trabalho, com exit 2, e abaixo está a primeira linha do erro em texto puro
 
 ```bash
 ssh-cli vps edit web1 --key ~/.ssh/id_ed25519 --password-stdin --json
@@ -1062,7 +1114,7 @@ error: the argument '--key <PATH>' cannot be used with '--password-stdin'
 - Uma passphrase sem nenhuma chave sai com 64 e deixa o registro intacto
 
 ### Variantes
-- Mude para o agente com `ssh-cli vps edit web1 --use-agent --json`, `updated` é `["use_agent","password"]` em um host de senha
+- Mude para o agente no Unix com `ssh-cli vps edit web1 --use-agent --agent-socket "$SSH_AUTH_SOCK" --json`, `updated` é `["use_agent","password","agent_socket"]` em um host de senha, e sem o socket o host não conecta ali
 - Acrescente uma passphrase a uma chave com `--key ~/.ssh/id_ed25519 --key-passphrase-stdin`
 
 ### Veja também
@@ -1072,7 +1124,7 @@ error: the argument '--key <PATH>' cannot be used with '--password-stdin'
 ## Como renomear um host sem digitar a credencial de novo
 
 ### Problema
-- O desvio export, edição, import redigia segredos e descartava a autenticação de agente
+- O desvio por export, edição e import apagava os segredos e descartava a autenticação de agente
 
 ### Solução
 
@@ -1095,7 +1147,7 @@ ssh-cli vps edit new-name --name newer-name --json
 - Repetir um rename sai com 66 porque o nome antigo não existe mais, então confira `ssh-cli vps list` em vez de repetir
 
 ### Variantes
-- Um destino já usado sai com 64 com `vps_duplicate` e um nome idêntico sai com 64 com `new name ... is identical to the current name`
+- Um destino já usado sai com 64 e `vps_duplicate`, e um nome idêntico sai com 64 e `new name ... is identical to the current name`
 - Um nome novo inválido também sai com 64
 - `ssh-cli vps rename ghost ghost` sai com 66 porque o host precisa existir antes de os nomes serem comparados
 
@@ -1127,16 +1179,17 @@ ssh-cli vps edit web1 --json
 - O host começou com `user` já `deploy`, então `updated` lista só `port` e `tags` na primeira chamada
 
 ### Explicação
-- As oito flags de limpeza são `--clear-tags`, `--no-key`, `--no-agent-socket`, `--clear-sudo-password`, `--clear-su-password`, `--no-tls-sni`, `--no-tls-client-cert` e `--no-tls-client-key`
+- As nove flags de limpeza são `--clear-tags`, `--no-key`, `--no-agent-socket`, `--clear-sudo-password`, `--clear-su-password`, `--no-tls-sni`, `--no-tls-client-cert`, `--no-tls-client-key` e `--no-tls-ca`
 - `--clear-tags` limpa primeiro e `--tag` depois acrescenta, então o resultado é `[staging]`
-- `--no-key` também limpa a passphrase, e limpar o único método de autenticação restante sai com 64 com `error_code` `domain_validation` e mensagem com prefixo `vps_auth:`, e não grava nada
+- `--no-key` também limpa a passphrase, e limpar o único método de autenticação restante sai com 64, `error_code` `domain_validation` e mensagem com prefixo `vps_auth:`, e não grava nada
 - Uma edição que não muda nada não faz nada: exit 0, `updated: []` e o `config.toml` não é reescrito
-- Cada flag de limpeza conflita com a flag de valor do seu campo, `--no-key --key` sai com 2
+- Cada flag de limpeza, menos a `--clear-tags`, conflita com a flag de valor do seu campo, `--no-key --key` sai com 2
 
 ### Variantes
 - Remova as duas metades do mTLS com `--no-tls-client-cert --no-tls-client-key`
 - Alterne o sudo com `--disable-sudo` e `--enable-sudo`, `updated` é `["disable_sudo"]`
 - `--no-agent-socket` em um host de agente com socket explícito sai com 64 onde a plataforma não tem endpoint padrão, passe `--agent-socket PATH` ou troque de método
+- Espere mais tempo por outro processo que grava o cadastro com `ssh-cli --lock-wait-ms 30000 vps edit web1 --port 2222 --json`, e o exit 69 quer dizer que a trava continuou ocupada
 
 ### Veja também
 - A tabela de flags em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -1181,7 +1234,7 @@ ssh-cli --config-dir legacy doctor --json | jaq -c '.local.invalid_host_names'
 
 ### Variantes
 - Um nome com um byte ESC é impresso como `a\u{1b}[2Jb` no modo texto e em `invalid_host_names`
-- Duas tabelas que normalizam para um nome saem com 65 com `config has two hosts named ...`
+- Duas tabelas que viram o mesmo nome depois de normalizadas saem com 65 e `config has two hosts named ...`
 
 ### Veja também
 - Reparar um nome de host legado em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -1234,7 +1287,7 @@ VPS 'a\u{1b}[2Jz' not found.
 
 ### Variantes
 - Nomes remotos recebem o mesmo cuidado, `ssh-cli sftp ls` e `ssh-cli sftp stat` também escapam `\n` e `\t` no modo texto
-- O stdout e o stderr remotos do `ssh-cli exec` ficam crus por desenho, filtre-os antes de imprimir em um terminal
+- O stdout e o stderr remotos do `ssh-cli exec` não são escapados, filtre-os antes de imprimir em um terminal
 
 ### Veja também
 - Reparar um nome de host legado acima e [AGENTS.pt-BR.md](AGENTS.pt-BR.md)
@@ -1269,7 +1322,7 @@ ssh-cli --config-dir shared doctor --json --select local.config_dir_permissions,
 - A correção é sua: rode `chmod 700` no diretório e a mesma chamada imprime `config_dir_exposed` igual a `false`
 
 ### Variantes
-- `config_dir_permissions` fica ausente fora do Unix e `config_dir_exposed` lê `false` lá
+- `config_dir_permissions` fica ausente fora do Unix, e ali `config_dir_exposed` vale `false`
 - No Windows o diretório depende da ACL do perfil porque não existe chmod
 
 ### Veja também
@@ -1336,6 +1389,7 @@ ssh-cli tls mtls import --name edge --cert ./client.pem --key ./client-key.pem -
 ssh-cli tls mtls import --name 'serviço-1' --cert ./client.pem --key ./client-key.pem --json
 ssh-cli tls mtls list --json
 ssh-cli tls mtls show edge --json
+ssh-cli tls mtls remove 'serviço-1' --json
 ```
 
 ```json
@@ -1343,6 +1397,7 @@ ssh-cli tls mtls show edge --json
 {"ok":true,"event":"tls-mtls-import","cert_path":"CONFIG_DIR/tls/mtls/serviço-1/cert.pem","key_path":"CONFIG_DIR/tls/mtls/serviço-1/key.pem","name":"serviço-1"}
 {"ok":true,"event":"tls-mtls-list","identities":["edge","serviço-1"]}
 {"ok":true,"event":"tls-mtls-show","cert_path":"CONFIG_DIR/tls/mtls/edge/cert.pem","key_path":"CONFIG_DIR/tls/mtls/edge/key.pem","name":"edge"}
+{"ok":true,"event":"tls-mtls-remove","name":"serviço-1"}
 ```
 
 - Um nome com caractere de inversão bidi como U+202E sai com 64 e não cria diretório
@@ -1358,9 +1413,9 @@ ssh-cli tls mtls show edge --json
 - `show` nunca imprime material de chave privada
 
 ### Variantes
-- Remova uma identidade com `ssh-cli tls mtls remove edge --json`, ele imprime `{"ok":true,"event":"tls-mtls-remove","name":"edge"}`
+- Uma chave privada que não pertence ao certificado faz o import sair com 64, então passe os dois arquivos do mesmo par
 - Anexe-a a um host com `ssh-cli vps edit web1 --tls --tls-client-cert CERT --tls-client-key KEY`
-- Desligue de novo o SSH sobre TLS com `ssh-cli vps edit web1 --no-tls --json`, `updated` é `["tls"]` e o SNI e os caminhos mTLS guardados ficam até você passar as flags de limpeza deles
+- Desligue de novo o SSH sobre TLS com `ssh-cli vps edit web1 --no-tls --json`, que também apaga o SNI, os caminhos mTLS e a CA guardados, e `updated` lista cada campo que mudou
 
 ### Veja também
 - TLS em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -1394,12 +1449,12 @@ ssh-cli vps edit web1 --name web-1 --dry-run --json
 ### Explicação
 - `--dry-run` é aceita só por `ssh-cli vps remove`, `ssh-cli vps import`, `ssh-cli vps edit`, `ssh-cli vps rename`, `ssh-cli sftp rm`, `ssh-cli sftp rmdir`, `ssh-cli secrets init` e `ssh-cli secrets reencrypt`
 - Em qualquer outro lugar ela sai com 64, então uma flag que não faz nada nunca passa por ensaio
-- O plano roda toda validação da execução real e traz `target_resolved`, `target_source` (`argv`), `host_resolved` e `host_source`
+- O plano do `ssh-cli vps remove`, do `ssh-cli vps rename` e do `ssh-cli vps edit` roda toda validação da execução real e traz `target_resolved`, `target_source` (`argv`), `host_resolved` e `host_source`
 - `active_rewritten` diz se o marcador `active` se moveria, sem movê-lo
 - Uma busca que falha não traz alvo, porque nenhum host chegou a ser escolhido
 
 ### Variantes
-- As operações remotas imprimem `vps` e `remote` no lugar, por exemplo `ssh-cli sftp rm prod /srv/app/stale.log --dry-run --json`
+- As operações remotas imprimem `vps` e `remote` no lugar, por exemplo `ssh-cli sftp rm prod /srv/app/stale.log --dry-run --json`, e esse plano não abre conexão, então não confere nem o nome do host nem o caminho
 - Uma chamada recusada é como `ssh-cli exec prod 'rm -rf /tmp/x' --dry-run --json` e sai com 64
 
 ### Veja também
@@ -1420,21 +1475,33 @@ ssh-cli scp download prod /tmp/missing.bin ./missing --json
 ```
 
 ```json
-{"ok":true,"event":"scp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"upload","vps":"prod","local":"./payload.bin","remote":"/tmp/payload.bin","bytes":8,"duration_ms":111,"mtime_preserved":true,"durable":true}
-{"ok":true,"event":"scp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"download","vps":"prod","local":"./payload.local","remote":"/tmp/payload.bin","bytes":8,"duration_ms":209,"mtime_preserved":true,"durable":true}
+{"ok":true,"event":"scp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"upload","vps":"prod","local":"./payload.bin","remote":"/tmp/payload.bin","bytes":8,"duration_ms":7,"mtime_preserved":true,"durable":true}
+{"ok":true,"event":"scp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"download","vps":"prod","local":"./payload.local","remote":"/tmp/payload.bin","bytes":8,"duration_ms":13,"mtime_preserved":true,"durable":true}
 {"exit_code":66,"error_code":"file_not_found","message":"file not found: /tmp/missing.bin","error_class":"permanent","retryable":false,"suggestion":"fix CLI arguments, registry state, or schema; do not retry unchanged","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false}
 ```
 
 ### Explicação
 - O SCP move só arquivos regulares, use `sftp --recursive` para árvores
-- Um download grava `<path>.ssh-cli.partial` e o renomeia de forma atômica, então uma falha deixa o caminho final intacto
+- Um download grava `<random>.ssh-cli.partial` na pasta do destino e o renomeia de forma atômica, então uma falha deixa o caminho final intacto
+- Um upload por `scp` grava direto no nome final, então um cortado pelo prazo ou por um sinal pode deixar metade do arquivo no servidor: repita o envio antes de usar o arquivo, ou use `sftp upload` para um arquivo novo
+- O erro de um envio cortado assim termina com `the file on the server may already have changed`
+- Dois envios ao mesmo tempo para o mesmo arquivo remoto podem os dois dar certo com o conteúdo misturado, como no `scp` do OpenSSH
+- O `scp download` de um arquivo de `/proc` chega vazio, porque ele se anuncia com tamanho 0, e o `scp upload` de um sai 64 e deixa o arquivo do servidor como estava, então use o `ssh-cli sftp`, que leva o conteúdo nos dois sentidos
+- Um arquivo de `/sys` falha com exit 74 nos dois sentidos, por `scp` e por `sftp`, porque tem menos conteúdo do que anuncia, e o envio de um pode deixar mudado o arquivo do servidor. Leia um remoto com `ssh-cli exec prod "cat /sys/class/net/lo/mtu" --json`, e copie um local antes para enviar a cópia
+- Um envio por `scp` para um FIFO que ninguém lê pode deixar o `scp` do servidor esperando ali, e o erro não avisa disso, então confira o servidor antes de repetir
+- Uma recusa do servidor sai com 74, `error_code` `remote_refused` e `retryable` false
+- Um destino local que é pasta, FIFO, dispositivo ou link para pasta sai com 64, e duas origens com o mesmo nome final também
 - Preservar mtime e modo é melhor esforço e `mtime_preserved` e `durable` informam o resultado real
+- Um download de um servidor OpenSSH do Windows ignora o modo recebido, e mantém o modo do arquivo local existente ou o padrão do sistema
 - Falhas com `--json` imprimem o envelope de erro no stderr
 
 ### Variantes
 - Envie vários arquivos para um diretório remoto que já existe com `ssh-cli scp upload prod f1 f2 /tmp/dir --json`, uma sessão e transferências seriais, e o evento é `scp-batch` com uma entrada de `results` por arquivo
 - Confira o resultado com `ssh-cli exec prod "ls -l /tmp/dir" --json`
-- Abra canais paralelos na mesma sessão com o global `--scp-file-concurrency 2` antes do subcomando, o padrão é 1
+- Baixe para uma pasta e mantenha o nome remoto com `ssh-cli scp download prod --src /var/log/app.log --dest ./out --json`, porque `--dest` é sempre uma pasta, e o evento é `scp-batch`
+- Abra canais paralelos na mesma sessão com o global `--scp-file-concurrency 2` antes do subcomando, o padrão é 1 e o `MaxSessions` do servidor é o limite
+- Troque em duas chamadas um arquivo que outros podem estar enviando ou lendo: `ssh-cli scp upload prod ./app.conf /srv/app/app.conf.new-1 --json` e depois `ssh-cli exec prod "mv -f -- /srv/app/app.conf.new-1 /srv/app/app.conf" --json`
+- Use um nome temporário diferente em cada envio e deixe-o na pasta do arquivo final, porque só ali o `mv` troca o arquivo de uma vez
 
 ### Veja também
 - Rotina diária do operador em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -1454,7 +1521,7 @@ sha256sum ./payload.bin
 ```
 
 ```json
-{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"upload","vps":"prod","local":"./payload.bin","remote":"/tmp/payload.bin","bytes":8,"duration_ms":1}
+{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"upload","vps":"prod","local":"./payload.bin","remote":"/tmp/payload.bin","bytes":8,"duration_ms":3,"skipped":0}
 d4e4877bac978b7952f0d544fc52ebff5411d351d129f1f056fa43f11da9af2b  /tmp/payload.bin
 d4e4877bac978b7952f0d544fc52ebff5411d351d129f1f056fa43f11da9af2b  ./payload.bin
 ```
@@ -1464,10 +1531,14 @@ d4e4877bac978b7952f0d544fc52ebff5411d351d129f1f056fa43f11da9af2b  ./payload.bin
 ### Explicação
 - Os digests iguais são o critério de aceite, efeito no destino em vez de afirmações do cliente (G15)
 - A G1 corrigiu o truncamento no upload na 0.5.3, então use a 0.5.3 ou mais nova
+- Um arquivo novo vai para um nome temporário e é renomeado no fim, então um upload cortado pelo prazo ou por um sinal não deixa nada com o nome final
+- Um upload sobre um arquivo existente, ou para uma pasta em que o servidor proíbe renomear ou apagar, grava direto e pode deixar metade do arquivo, então repita o envio antes de usar o arquivo
+- Um log em uso e um arquivo de `/proc` também são enviados, e de um log que cresce só vai o que existia no começo
+- O `--timeout` também limita a abertura da sessão `sftp`, então um servidor que aceita a conexão e nunca responde por `sftp` termina em `ssh_timeout` com exit 74
 - Downloads gravam um arquivo parcial e o renomeiam, e falhas de `set_permissions` local são expostas (G18)
 
 ### Variantes
-- Mova uma árvore com `ssh-cli sftp upload --recursive prod ./dist/tree /opt/app/tree --json`, links simbólicos não são seguidos
+- Mova uma árvore com `ssh-cli sftp upload --recursive prod ./dist/tree /opt/app/tree --json`, links simbólicos não são seguidos e `skipped` os conta
 - Distribua para todos os hosts com `ssh-cli sftp upload --all ./payload.bin /tmp/payload.bin --json`
 
 ### Veja também
@@ -1489,8 +1560,8 @@ sha256sum ./out/f1.local
 ```
 
 ```json
-{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"download","vps":"prod","local":"./out/f1.local","remote":"/srv/app/f1","bytes":2,"duration_ms":1}
-{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"download","vps":"prod","local":"./out/tree","remote":"/srv/app/tree","bytes":2,"duration_ms":6,"recursive":true}
+{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"download","vps":"prod","local":"./out/f1.local","remote":"/srv/app/f1","bytes":2,"duration_ms":4,"skipped":0}
+{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"download","vps":"prod","local":"./out/tree","remote":"/srv/app/tree","bytes":2,"duration_ms":7,"recursive":true,"skipped":0}
 {"exit_code":66,"error_code":"file_not_found","message":"file not found: /srv/app/missing","error_class":"permanent","retryable":false,"suggestion":"fix CLI arguments, registry state, or schema; do not retry unchanged","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false}
 ```
 
@@ -1499,12 +1570,15 @@ sha256sum ./out/f1.local
 ### Explicação
 - A chamada da árvore imprime um documento `sftp-transfer` com `recursive: true` e `bytes`
 - Uma árvore mantém a estrutura, `./out/tree/sub/f` aparece para um remoto `tree/sub/f`, e links simbólicos não são seguidos
-- Um caminho remoto ausente sai com 66 com `file not found` e não deixa arquivo local para trás
+- Links, FIFOs e dispositivos ficam de fora e são contados em `skipped`, e um nome inválido sai com 64 antes de o primeiro arquivo ser gravado
+- Um caminho remoto ausente sai com 66 e `file not found`, e não deixa arquivo local para trás
 - Um download único grava um arquivo parcial e o renomeia, então o caminho final nunca fica pela metade
+- Um log que cresce durante a cópia para no tamanho que tinha no começo, e um que está vazio no começo chega vazio, os dois com exit 0
+- Um arquivo de `/sys` falha com `retryable` true embora a repetição falhe do mesmo jeito, então leia-o com `ssh-cli exec` e `cat`
 - Os bits de permissão são mascarados com `SFTP_PERM_MASK_UNTRUSTED` (`0o0777`), então um servidor não consegue te entregar um arquivo setuid (A3)
 
 ### Variantes
-- Baixe um arquivo de todos os hosts com `ssh-cli sftp download --all /var/log/app.log ./app.log --json`, cada arquivo cai como `./app.log.<vps>` e o evento é `sftp-batch`
+- Baixe um arquivo de todos os hosts com `ssh-cli sftp download --all /var/log/app.log ./app.log --json`, cada arquivo cai como `./app.<vps>.log` e o evento é `sftp-batch`
 - Baixe várias origens com `--hosts web1,web2 --src f1 --src f2 --dest ./out`, os arquivos caem em `./out/<host>/`
 
 ### Veja também
@@ -1527,7 +1601,7 @@ ssh-cli exec prod "ls /srv/app/tree" --json | jaq -r .stdout
 ```
 
 ```text
-{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"upload","vps":"prod","local":"./tree","remote":"/srv/app/tree","bytes":4,"duration_ms":2,"recursive":true}
+{"ok":true,"event":"sftp-transfer","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","direction":"upload","vps":"prod","local":"./tree","remote":"/srv/app/tree","bytes":4,"duration_ms":5,"recursive":true,"skipped":1}
 87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7  a
 0263829989b6fd954f72baaf2fc64bc2e2f01d692d4de72986ea808f6e99813f  sub/f
 87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7  a
@@ -1542,7 +1616,7 @@ sub
 ### Explicação
 - `bytes` é a soma dos bytes dos arquivos que a chamada moveu, 4 aqui para dois arquivos de 2 bytes, e não prova conteúdo nenhum
 - Digests iguais por arquivo são o critério de aceite, efeito no destino em vez de afirmações do cliente
-- O link simbólico não é seguido, então não chega ao lado remoto
+- O link simbólico não é seguido, então não chega ao lado remoto, e conta um em `skipped`
 - Uma chamada recursiva imprime um documento `sftp-transfer` com `recursive: true`
 
 ### Variantes
@@ -1571,22 +1645,24 @@ ssh-cli sftp rm prod /tmp/rem/payload.bin --json
 
 ```json
 {"ok":true,"event":"sftp-list","vps":"prod","path":"/tmp/rem","entries":[{"name":"payload.bin","path":"/tmp/rem/payload.bin","kind":"file","size":8,"mode":33188}]}
-{"ok":true,"event":"sftp-fs-op","op":"stat","vps":"prod","path":"/tmp/rem/payload.bin","duration_ms":0,"kind":"file","size":8,"mode":33188,"mtime":1792458836}
-{"ok":true,"event":"sftp-fs-op","op":"mkdir","vps":"prod","path":"/tmp/rem/app","duration_ms":318}
-{"ok":true,"event":"sftp-fs-op","op":"rename","vps":"prod","path":"/tmp/rem/app","to":"/tmp/rem/app.bak","duration_ms":311}
+{"ok":true,"event":"sftp-fs-op","op":"stat","vps":"prod","path":"/tmp/rem/payload.bin","duration_ms":0,"kind":"file","size":8,"mode":33188,"mtime":1798089806}
+{"ok":true,"event":"sftp-fs-op","op":"mkdir","vps":"prod","path":"/tmp/rem/app","duration_ms":46}
+{"ok":true,"event":"sftp-fs-op","op":"rename","vps":"prod","path":"/tmp/rem/app","to":"/tmp/rem/app.bak","duration_ms":46}
 {"ok":true,"event":"dry-run","dry_run":true,"executed":false,"operation":"sftp-rmdir","remote":"/tmp/rem/app.bak","vps":"prod"}
-{"ok":true,"event":"sftp-fs-op","op":"rm","vps":"prod","path":"/tmp/rem/payload.bin","duration_ms":210}
+{"ok":true,"event":"sftp-fs-op","op":"rm","vps":"prod","path":"/tmp/rem/payload.bin","duration_ms":45}
 ```
 
 ### Explicação
 - `ssh-cli sftp ls` imprime o evento `sftp-list`, e `ssh-cli sftp mkdir`, `ssh-cli sftp rename`, `ssh-cli sftp rm` e `ssh-cli sftp rmdir` imprimem `sftp-fs-op` com o `op` que rodaram
 - `ssh-cli sftp stat` imprime `sftp-fs-op` com `op` igual a `stat` e acrescenta `kind`, `size`, `mode` e `mtime`
 - `ssh-cli sftp rm` e `ssh-cli sftp rmdir` aceitam `--dry-run`, os outros verbos não
+- Uma mudança com a resposta perdida traz `retryable` false, então rode `ssh-cli sftp stat` antes de repeti-la
+- O `ssh-cli sftp ls` sai com 64 assim que a pasta passa de 100000 entradas
 - O modo texto escapa `\n` e `\t` em nomes remotos, então um nome forjado não adiciona linhas falsas
 - Os bits de permissão do download são mascarados com `SFTP_PERM_MASK_UNTRUSTED` (`0o0777`) e o upload usa `SFTP_PERM_MASK` (`0o7777`)
 
 ### Variantes
-- Um caminho ausente sai com 66 com `file not found`
+- Um caminho ausente sai com 66 e `file not found`
 - Schemas: `sftp-list`, `sftp-fs-op`, `sftp-transfer` e `sftp-batch`
 
 ### Veja também
@@ -1696,6 +1772,16 @@ ssh-cli tls acme complete --domain example.com --json
 {"exit_code":66,"error_code":"file_not_found","message":"file not found: no pending ACME order for example.com; run `tls acme issue --domain example.com --print-challenge` first","error_class":"permanent","retryable":false,"suggestion":"fix CLI arguments, registry state, or schema; do not retry unchanged"}
 ```
 
+- Com um domínio seu, crie a conta e peça o desafio, e o `--staging` ensaia no servidor de teste da CA
+
+```bash
+DOMAIN='<YOUR_DOMAIN>'
+ssh-cli tls acme account create --contact "mailto:ops@$DOMAIN" --staging --json
+ssh-cli tls acme issue --domain "$DOMAIN" --staging --print-challenge --json
+```
+
+- Publique o registro DNS TXT de `dns_name` e `dns_value`, espere o DNS mostrá-lo e só então rode `ssh-cli tls acme complete --domain <YOUR_DOMAIN> --json`
+
 ### Explicação
 - `ssh-cli tls provider` informa a pilha: só rustls com `aws_lc_rs`, não há OpenSSL em tempo de execução
 - Compilar do código-fonte exige um compilador C, porque o provider `aws_lc_rs` compila o `aws-lc-sys`
@@ -1705,9 +1791,14 @@ ssh-cli tls acme complete --domain example.com --json
 - O material fica no diretório de configuração em `tls/`, e `ssh-cli tls paths` imprime cada raiz
 
 ### Variantes
-- Crie a conta com `ssh-cli tls acme account create --contact mailto:ops@<YOUR_DOMAIN>`, acrescente `--staging` para ensaiar
-- A chamada de criação contata o diretório ACME, um contato em domínio reservado como `example.com` sai com 64 com `invalidContact` e repetir não adianta
-- Peça e conclua com `ssh-cli tls acme issue --domain example.com --print-challenge` e `ssh-cli tls acme complete --domain example.com`
+- Saia do ensaio com `ssh-cli tls acme account create --contact mailto:ops@<YOUR_DOMAIN> --force --json`, que troca a conta guardada, porque sem `--force` uma conta existente sai com 64
+- Use `--staging` no `ssh-cli tls acme issue` só com uma conta criada com `--staging`, porque uma divergência sai com 64
+- Repita `ssh-cli tls acme complete` depois de uma resposta perdida, porque a chave privada é salva antes de o pedido ser enviado
+- Dê mais tempo a uma CA lenta com `ssh-cli --timeout 300000 tls acme complete --domain example.com`, embora cada espera pela CA continue durando no máximo 30 segundos
+- Quando a CA recusa o pedido a chamada sai com 64, e o `message` traz o motivo dela e o registro DNS TXT que ela esperava
+- A criação da conta fala com o servidor ACME, um contato em domínio reservado como `example.com` sai com 64 e `invalidContact`, e repetir não adianta
+- O `ssh-cli tls acme issue` sem `--print-challenge` sai com 64, porque o pedido sempre leva duas chamadas e nunca fica esperando você
+- O JSON do `ssh-cli tls acme issue` traz em `next_command` a chamada que conclui, e `dns_name` e `dns_value` vazios querem dizer que não há registro a publicar
 
 ### Veja também
 - TLS em [HOW_TO_USE.pt-BR.md](HOW_TO_USE.pt-BR.md)
@@ -1727,16 +1818,17 @@ ssh-cli --replace-host-key exec prod "echo hi" --json
 
 ```json
 {"exit_code":77,"error_code":"host_key_changed","message":"host key changed for prod.example.com:22: expected SHA256:STORED, got SHA256:OFFERED (use --replace-host-key if legitimate)","error_class":"permanent","retryable":false,"suggestion":"change credentials (--key / --password-stdin) or host-key policy; do not blind-retry","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false}
-{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"hi\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":92}
+{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"hi\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":6}
 ```
 
 ### Explicação
 - A primeira conexão registra a chave em `known_hosts` e uma divergência depois sai com 77
+- Uma linha do `known_hosts` sem impressão digital também sai com 77 para aquele host, e a mesma flag a conserta
 - Confirme a rotação com um humano antes de passar `--replace-host-key`
 - A flag troca a chave guardada naquela única chamada e as chamadas seguintes passam sem ela
 
 ### Variantes
-- Mantenha `--replace-host-key` fora de scripts padrão, ele remove a proteção contra interceptação
+- Mantenha `--replace-host-key` fora dos scripts de rotina, porque ela remove a proteção contra interceptação
 - Não repita o exit 77 às cegas, mude as credenciais ou a política de chave de host antes
 
 ### Veja também
@@ -1746,7 +1838,7 @@ ssh-cli --replace-host-key exec prod "echo hi" --json
 ## Como desativar a elevação para automação não confiável
 
 ### Problema
-- Um fluxo não confiável precisa ficar sem privilégio seja o que for que o registro do host guarda
+- Um fluxo não confiável precisa ficar sem privilégio, não importa o que o registro do host guarda
 
 ### Solução
 
@@ -1756,7 +1848,7 @@ ssh-cli --disable-sudo sudo-exec prod "id -u" --json
 ```
 
 ```json
-{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"1000\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":94}
+{"target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false,"stdout":"1000\n","stderr":"","exit_code":0,"truncated_stdout":false,"truncated_stderr":false,"duration_ms":7}
 {"exit_code":77,"error_code":"sudo_disabled","message":"sudo/su disabled for this host (disable_sudo)","error_class":"permanent","retryable":false,"suggestion":"fix CLI arguments, registry state, or schema; do not retry unchanged","target_resolved":"prod","target_source":"argv","host_resolved":"prod","host_source":"argv","active_fallback":false}
 ```
 
@@ -1818,13 +1910,13 @@ fails=0 soft_sudo=0 tmp_destroyed=yes
 ### Explicação
 - O script imprime só rótulos PASS, FAIL e SKIP, nunca um host, um usuário ou uma senha
 - `--local-sshd` sobe um sshd sem privilégio no loopback, é só Unix
-- Sem um host de laboratório o script sai com 0 com SKIP, seguro sem rede
+- Sem um host de laboratório o script sai com 0 e SKIP, então pode rodar sem rede
 - A matriz oficial é E01 a E21, E10 a E14 cobrem SCP, E17 e E18 cobrem checksum e árvores SFTP, E19 cobre o item reduzido de `vps list --select` contra o schema publicado, E20 cobre `--select` com `--limit` e a contabilização no stderr, e E21 cobre a rotação de um perfil vivo para o cofre com `--force`, a ida e volta em dois processos e a legibilidade do inventário que já existia
 
 ### Variantes
 - No Windows rode `py -3 scripts/e2e_real_ssh.py ...`
 - Aponte para outro binário com `--bin`, o padrão é `target/release/ssh-cli`
-- Prefira um sshd local ou um VPS descartável e evite tempestades de falha de autenticação em produção por causa do fail2ban
+- Prefira um sshd local ou um VPS descartável e evite muitas falhas de login seguidas em produção, por causa do fail2ban
 
 ### Veja também
 - O catálogo de suítes em [TESTING.pt-BR.md](TESTING.pt-BR.md)

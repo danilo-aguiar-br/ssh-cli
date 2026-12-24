@@ -19,6 +19,9 @@ use std::path::Path;
 /// Deliberately not a `#[cfg(test)]` helper on `crate::vps`: adding a seeding entry
 /// point to the production surface to serve one test is exactly the kind of
 /// single-use abstraction the component rules refuse.
+///
+/// The save gives up when a stop signal arrived, and the signal tests raise that flag
+/// for the whole process. A test that calls this must therefore be `#[serial]`.
 fn seed_host(config: &Path, name: &str) {
     let path = crate::vps::resolve_config_path(Some(config)).expect("resolve config path");
     // Load-then-insert rather than overwrite, so successive calls accumulate: the
@@ -237,6 +240,7 @@ fn parser_rejects_use_active_with_selectors() {
 /// The lookup is why this test lives here rather than beside `parse_exec_target`:
 /// the parser is deliberately pure, and the inventory is read one layer up.
 #[test]
+#[serial_test::serial]
 fn parse_exec_target_rejects_known_vps_as_command() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let config = tmp.path().to_path_buf();
@@ -279,6 +283,7 @@ fn parse_exec_target_rejects_known_vps_as_command() {
 /// Without this the rule above could be implemented as "reject any positional under
 /// `--use-active`", which would break the opt-in it exists to protect.
 #[test]
+#[serial_test::serial]
 fn use_active_still_accepts_a_command_that_is_not_a_host() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let config = tmp.path().to_path_buf();

@@ -32,7 +32,7 @@ fn sandbox() -> TempDir {
 #[serial]
 fn roundtrip_with_xdg_key() {
     let _tmp = sandbox();
-    init_primary_key(false, false).expect("init key");
+    init_primary_key(false).expect("init key");
     let plain = "fake-test-password-not-real";
     let enc = serialize_secret(plain).unwrap();
     assert!(is_encrypted_blob(&enc));
@@ -72,7 +72,7 @@ fn default_auto_creates_secrets_key() {
 #[serial]
 fn blob_without_key_fails() {
     let tmp = sandbox();
-    init_primary_key(false, false).expect("init");
+    init_primary_key(false).expect("init");
     let enc = serialize_secret("fake-secret").unwrap();
     // Drop key material from sandbox; allow plaintext so deserialize path
     // still requires a key for encrypted blobs.
@@ -94,7 +94,7 @@ fn blob_without_key_fails() {
 fn empty_secret_never_encrypted_blob() {
     // GAP-SSH-EXP-001
     let _tmp = sandbox();
-    init_primary_key(false, false).expect("init");
+    init_primary_key(false).expect("init");
     let out = serialize_secret("").unwrap();
     assert_eq!(out, "");
     assert!(!is_encrypted_blob(&out));
@@ -107,7 +107,7 @@ fn v2_blob_rejects_foreign_host_and_field() {
     // A7: an operator editing config.toml must not be able to move a blob
     // between hosts or between fields and still have it decrypt.
     let _tmp = sandbox();
-    init_primary_key(false, false).expect("init key");
+    init_primary_key(false).expect("init key");
     let plain = "fake-bound-secret";
     let host_a = SecretContext::new("host-a", "password");
     let enc = serialize_secret_in_context(host_a, plain).unwrap();
@@ -135,7 +135,7 @@ fn unbound_blob_stays_readable_under_any_context() {
     // Migration: call sites not yet passing host/field write unbound blobs;
     // wiring a context later must not lock the user out of their config.
     let _tmp = sandbox();
-    init_primary_key(false, false).expect("init key");
+    init_primary_key(false).expect("init key");
     let plain = "fake-unbound-secret";
     let enc = serialize_secret(plain).unwrap();
     assert!(enc.starts_with(ENC_PREFIX_V2));
@@ -149,7 +149,7 @@ fn unbound_blob_stays_readable_under_any_context() {
 fn legacy_v1_blob_still_decrypts() {
     // Existing configs hold v1 blobs sealed without associated data.
     let _tmp = sandbox();
-    init_primary_key(false, false).expect("init key");
+    init_primary_key(false).expect("init key");
     let (key, _) = load_primary_key().unwrap();
     let key = key.expect("key present");
     let plain = "fake-legacy-v1-secret";
@@ -202,7 +202,7 @@ fn init_creates_file() {
     clear_key_env();
     let tmp = TempDir::new().unwrap();
     set_config_dir(Some(tmp.path().to_path_buf()));
-    let st = init_primary_key(false, false).unwrap();
+    let st = init_primary_key(false).unwrap();
     assert!(st.encryption_active);
     assert_eq!(st.source, KeySource::XdgFile);
     assert!(st.key_file_path.is_file());

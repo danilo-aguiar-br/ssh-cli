@@ -34,11 +34,12 @@ mod names;
 mod ports;
 mod time;
 
-pub use command::{KeyPath, RemoteCommand};
+pub use command::{utf8_path, KeyPath, RemoteCommand};
 pub use error::{domain_err, secret_nonempty, DomainError};
 pub use http_url::{AcmeOrderUrl, HttpsUrl};
 pub use ids::{BatchRunId, CorrelationId};
 pub use limits::{CharLimit, TimeoutMs};
 pub use names::{try_tags, HostTag, SshHost, SshUser, VpsName};
 pub use ports::{BindPort, SshPort};
-pub use time::{AddedAt, CreatedAt, Rfc3339Utc};
+// `self::` because a crate named `time` is also a dependency.
+pub use self::time::{AddedAt, CreatedAt, Rfc3339Utc};

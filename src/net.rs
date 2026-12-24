@@ -10,8 +10,10 @@
 //! - **DNS:** async via [`tokio::net::lookup_host`] (cancelable with outer timeouts).
 //! - **Dial:** try all resolved [`std::net::SocketAddr`]s; race families with a short delay
 //!   (RFC 8305-inspired) and abort losers on first success.
+//! - **Deadline:** [`under_timeout`] bounds a whole network operation and hears the stop signal.
 //! - **Workload:** pure I/O; no CPU fan-out, no Rayon.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -19,7 +21,45 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
-use crate::constants::HAPPY_EYEBALLS_ATTEMPT_DELAY_MS;
+use crate::constants::{FAN_OUT_SIGNAL_POLL_INTERVAL_MS, HAPPY_EYEBALLS_ATTEMPT_DELAY_MS};
+use crate::errors::{SshCliError, SshCliResult};
+
+/// Wall-clock deadline of one network operation: SFTP, SCP, connect or ACME (G-SFTP-R05).
+///
+/// The stop signal is checked on a timer, because a stalled server sends nothing that
+/// would wake `fut`. Either way `fut` is dropped where it stands.
+///
+/// # Errors
+/// [`SshCliError::SshTimeout`] when the future exceeds `timeout_ms`, and
+/// [`SshCliError::Cancelled`] on a stop signal.
+pub async fn under_timeout<T, F>(timeout_ms: u64, fut: F) -> SshCliResult<T>
+where
+    F: Future<Output = SshCliResult<T>>,
+{
+    let mut poll = tokio::time::interval(Duration::from_millis(FAN_OUT_SIGNAL_POLL_INTERVAL_MS));
+    let stop_signal = async {
+        while !crate::signals::should_stop() {
+            poll.tick().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop_signal => Err(SshCliError::Cancelled),
+        done = tokio::time::timeout(Duration::from_millis(timeout_ms), fut) => {
+            done.unwrap_or(Err(SshCliError::SshTimeout(timeout_ms)))
+        }
+    }
+}
+
+/// Whether a listen or origin address stays inside its own machine.
+///
+/// An empty name means every interface (RFC 4254), so it is not one of them.
+pub(crate) fn is_loopback_name(name: &str) -> bool {
+    name == "localhost"
+        || name
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
 
 /// Resolve `host:port` and dial with multi-address Happy Eyeballs racing.
 ///

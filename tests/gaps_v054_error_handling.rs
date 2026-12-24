@@ -87,6 +87,7 @@ fn g_err_08_envelope_includes_error_code() {
         host_resolved: None,
         host_source: None,
         active_fallback: None,
+        remote_process_may_be_running: None,
     };
     let s = serde_json::to_string(&env).expect("ser");
     assert!(s.contains("\"error_code\":\"vps_not_found\""), "{s}");

@@ -39,6 +39,9 @@ fn fingerprints_eq(a: &str, b: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// What the refusal shows in place of a fingerprint that the file does not have.
+const NO_FINGERPRINT: &str = "no fingerprint stored";
+
 /// Map of host:port → fingerprint.
 #[derive(Debug, Default, Clone)]
 pub struct KnownHosts {
@@ -97,21 +100,30 @@ impl KnownHosts {
 
     /// Loads the file (empty if missing). Does **not** take the flock.
     ///
+    /// A line without a fingerprint is kept with an empty one, so its host is refused
+    /// instead of being accepted again as new. A broken link is an error for the same
+    /// reason: only a file that is not there means that no host is known.
+    ///
     /// # Errors
     /// Returns an error when the file exists but cannot be read within the size cap.
     pub fn load(path: PathBuf) -> SshCliResult<Self> {
         let mut entries = BTreeMap::new();
-        if path.exists() {
-            let text = crate::paths::read_text_capped(&path, crate::paths::MAX_KNOWN_HOSTS_BYTES)?;
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let mut parts = line.split_whitespace();
-                if let (Some(k), Some(fp)) = (parts.next(), parts.next()) {
-                    entries.insert(k.to_string(), fp.to_string());
-                }
+        let unreadable =
+            |e: std::io::Error| SshCliError::Io(e).at_path("cannot read known hosts", &path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self { entries, path });
+            }
+            Err(e) => return Err(unreadable(e)),
+        }
+        let text = crate::paths::read_text_capped(&path, crate::paths::MAX_KNOWN_HOSTS_BYTES)
+            .map_err(unreadable)?;
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            if let Some(host) = parts.next().filter(|first| !first.starts_with('#')) {
+                let fingerprint = parts.next().unwrap_or_default();
+                entries.insert(host.to_string(), fingerprint.to_string());
             }
         }
         Ok(Self { entries, path })
@@ -197,7 +209,7 @@ impl KnownHosts {
 ///
 /// - No entry: accept and record (TOFU).
 /// - Matching entry: accept.
-/// - Differing entry: refuse, unless `replace` is true.
+/// - Differing entry, or entry without a fingerprint: refuse, unless `replace` is true.
 ///
 /// Reloads from disk under the lock so concurrent multi-host first-connect
 /// sees peers' writes before deciding.
@@ -237,7 +249,11 @@ pub fn verify_tofu(
         Some(existing) => Err(SshCliError::HostKeyChanged {
             host: host.to_string(),
             port,
-            expected: existing,
+            expected: if existing.is_empty() {
+                NO_FINGERPRINT.to_string()
+            } else {
+                existing
+            },
             obtained: fingerprint.to_string(),
         }),
     }

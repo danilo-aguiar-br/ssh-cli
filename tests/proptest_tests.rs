@@ -81,7 +81,7 @@ proptest! {
     }
 }
 
-// ---------- G-DOM-07: domain type roundtrips (chrono / uuid / url) ----------
+// ---------- G-DOM-07: domain type roundtrips (time / uuid / url) ----------
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]

@@ -15,8 +15,9 @@
 //!
 //! What lives *here* is everything the modes genuinely share: the deadline
 //! wrapper, the counters it reads after cancellation, the exposure guards, and
-//! the two helpers (`pump`, `drain_forwards`) that every mode ends up calling.
+//! `pump`, which every mode ends up calling. `lifecycle` holds how they stop.
 
+mod lifecycle;
 mod local;
 mod reverse;
 mod socks;
@@ -126,7 +127,8 @@ pub struct TunnelRequest {
 /// [`SshCliError::InvalidArgument`] for a zero deadline, an unacknowledged
 /// routable bind or an invalid remote socket; [`SshCliError::VpsNotFound`] for an
 /// unknown host; [`SshCliError::SshTimeout`] when the deadline expires *before*
-/// the listener is up.
+/// the listener is up. Once it is up: [`SshCliError::SshConnection`] when the
+/// connection is lost, and [`SshCliError::Io`] when the listener fails.
 pub async fn run_tunnel(request: TunnelRequest) -> Result<()> {
     let TunnelRequest {
         vps_name,
@@ -169,9 +171,14 @@ pub async fn run_tunnel(request: TunnelRequest) -> Result<()> {
 
     let vps = find_by_name(config_override.as_deref(), &vps_name)?
         .ok_or_else(|| SshCliError::VpsNotFound(vps_name.clone()))?;
+    crate::json_wire::set_resolved_target(&crate::json_wire::ExecTarget::new(
+        vps_name.clone(),
+        crate::json_wire::TargetSource::Argv,
+    ));
 
     let path = crate::vps::resolve_config_path(config_override.as_deref())?;
     let cfg = resolve_tunnel_connection(vps, auth, Some(&path), replace_host_key);
+    let handshake_timeout = Duration::from_millis(cfg.timeout_ms.get());
 
     tracing::info!(
         vps = %vps_name,
@@ -225,6 +232,7 @@ pub async fn run_tunnel(request: TunnelRequest) -> Result<()> {
             },
             mode,
             client,
+            handshake_timeout,
         )
         .await
     })
@@ -244,35 +252,36 @@ pub async fn run_tunnel(request: TunnelRequest) -> Result<()> {
                 local_port: u16::try_from(stats.effective_port.load(Ordering::Acquire))
                     .unwrap_or(local_port),
                 forwards_served: stats.forwards_served.load(Ordering::Relaxed),
+                forwards_failed: stats.forwards_failed(),
                 capacity_waits: stats.capacity_waits.load(Ordering::Relaxed),
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 mode: mode_label,
             });
-            // R10 shape: never discard the Result. This event is the *only* thing that
-            // distinguishes `deadline`, `signal` and `accept_error`, which all end with
-            // exit 0. Swallowing the error would hand an agent a successful exit with no
-            // way to learn which ending occurred, so the failure goes to stderr.
+            // R10 shape: never discard the Result. Without this event an agent has no
+            // counters and cannot tell the endings apart, so the failure goes to stderr.
             if let Err(e) = output::print_tunnel_closed_json(&event) {
                 tracing::warn!(err = %e, "failed to emit tunnel_closed event");
             }
         }
     };
 
-    match result {
-        Ok(inner) => {
-            emit_closed(stats.close_reason());
-            inner
-        }
+    let served = match result {
+        Ok(served) => served,
         Err(_) if bound.load(Ordering::Acquire) => {
-            tracing::info!(timeout_ms, "tunnel ended by one-shot deadline (success)");
-            emit_closed(crate::json_wire::TunnelCloseReason::Deadline);
+            tracing::info!(timeout_ms, "tunnel ended by one-shot deadline");
             Ok(())
         }
         Err(_) => {
             tracing::warn!(timeout_ms, "tunnel timeout before local bind");
-            Err(SshCliError::SshTimeout(timeout_ms).into())
+            return Err(SshCliError::SshTimeout(timeout_ms).into());
         }
-    }
+    };
+    // The deadline may expire while the loop winds down after a failure, so the reason
+    // comes from what the loop recorded and never from the branch taken above.
+    let reason = stats.close_reason();
+    emit_closed(reason);
+    served?;
+    lifecycle::outcome(&stats, reason).map_err(Into::into)
 }
 
 /// Builds the connection config for a tunnel from an already-loaded registry record.
@@ -345,6 +354,7 @@ async fn serve_mode(
     ctx: ServeContext,
     mode: TunnelMode,
     client: Box<dyn SshClientTrait>,
+    handshake_timeout: Duration,
 ) -> Result<()> {
     let ServeContext {
         vps_name,
@@ -402,6 +412,7 @@ async fn serve_mode(
                     timeout_ms,
                     json,
                     kind,
+                    handshake_timeout,
                 },
                 client,
                 bound_flag,
@@ -441,15 +452,15 @@ pub fn guard_network_exposure(bind_addr: &str, accepted: bool) -> Result<(), Ssh
 /// Rejects a reverse forward that would publish a *remote* listener.
 ///
 /// The mirror of [`guard_network_exposure`] for the inverted direction. The
-/// address is not parsed as an IP because RFC 4254 also assigns meaning to names
-/// and to the empty string (all interfaces), so an IP parser would reject the
-/// very forms that matter most.
+/// address need not be an IP because RFC 4254 also assigns meaning to names
+/// and to the empty string (all interfaces), so an IP parser alone would reject
+/// the very forms that matter most.
 ///
 /// # Errors
 /// [`SshCliError::InvalidArgument`] (exit 64) when the remote bind is routable
 /// and `accepted` is false.
 pub fn guard_remote_exposure(remote_bind: &str, accepted: bool) -> Result<(), SshCliError> {
-    let loopback = matches!(remote_bind, "127.0.0.1" | "::1" | "localhost");
+    let loopback = crate::net::is_loopback_name(remote_bind);
     if loopback || accepted {
         if !loopback {
             tracing::warn!(
@@ -503,25 +514,6 @@ where
     }
 }
 
-/// Drains in-flight forwards with a bounded grace, aborting what will not finish.
-pub(crate) async fn drain_forwards(forwards: &mut tokio::task::JoinSet<()>) {
-    if crate::signals::is_force_exit() {
-        tracing::info!("force-exit: aborting tunnel forwards");
-        forwards.abort_all();
-    }
-    // Bounded drain: cooperative cancel gets a short grace; force already aborted.
-    let drain = tokio::time::timeout(
-        Duration::from_secs(crate::constants::TUNNEL_FORWARD_DRAIN_TIMEOUT_SECS),
-        async { while forwards.join_next().await.is_some() {} },
-    )
-    .await;
-    if drain.is_err() {
-        tracing::warn!("tunnel forward drain timed out; aborting remainder");
-        forwards.abort_all();
-        while forwards.join_next().await.is_some() {}
-    }
-}
-
 /// Testable local-forward loop (see [`run_tunnel_with_client_stats`] for counters).
 ///
 /// # Errors
@@ -558,6 +550,7 @@ pub async fn run_tunnel_with_client_stats(
                 host: remote_host.to_string(),
                 port: remote_port,
             },
+            handshake_timeout: Duration::from_millis(ctx.timeout_ms),
         },
         client,
         ctx.bound_flag,

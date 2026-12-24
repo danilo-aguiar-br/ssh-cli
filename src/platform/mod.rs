@@ -70,17 +70,22 @@ pub fn initialize_platform() -> Result<()> {
         windows::configure_console()?;
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        linux::detect_sandbox();
-    }
-
     #[cfg(target_os = "macos")]
     {
         macos::initialize();
     }
 
-    // Cross-platform observability: one structured debug line at boot.
+    Ok(())
+}
+
+/// Logs the detected runtime, plus a warning inside a Flatpak or Snap sandbox.
+///
+/// MUST run after the log filter follows `-v`: the bootstrap filter keeps only errors.
+pub fn log_runtime() {
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_sandbox();
+    }
     let env = detect_runtime();
     tracing::debug!(
         os = env.os,
@@ -92,8 +97,6 @@ pub fn initialize_platform() -> Result<()> {
         sandbox = env.sandbox.unwrap_or("none"),
         "runtime environment detected"
     );
-
-    Ok(())
 }
 
 /// Normalizes a stdin line by stripping trailing `\r` (CRLF → LF).

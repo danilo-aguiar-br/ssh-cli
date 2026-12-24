@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 //! Text-mode formatters for VPS CRUD and one-shot execution.
 
-use super::emit::{is_quiet, write_line};
+use super::emit::{is_quiet, print_warning, write_line};
 use super::sanitize::escape_untrusted;
 use crate::masking::mask;
 use crate::ssh::ExecutionOutput;
@@ -219,6 +219,7 @@ pub fn print_details_text(r: &VpsRecord) -> io::Result<()> {
     let tls_sni = escape_untrusted(r.tls_sni.as_deref().unwrap_or("(host name)"));
     let tls_client_cert = escape_untrusted(r.tls_client_cert.as_deref().unwrap_or("(not set)"));
     let tls_client_key = escape_untrusted(r.tls_client_key.as_deref().unwrap_or("(not set)"));
+    let tls_ca = escape_untrusted(r.tls_ca.as_deref().unwrap_or("(public CAs)"));
 
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -240,6 +241,7 @@ pub fn print_details_text(r: &VpsRecord) -> io::Result<()> {
     writeln!(out, "TLS SNI:        {tls_sni}")?;
     writeln!(out, "TLS cli cert:   {tls_client_cert}")?;
     writeln!(out, "TLS client key: {tls_client_key}")?;
+    writeln!(out, "TLS CA:         {tls_ca}")?;
     writeln!(out, "Sudo password:  {sudo}")?;
     writeln!(out, "Su password:    {su}")?;
     writeln!(out, "Timeout (ms):   {}", r.timeout_ms)?;
@@ -255,7 +257,8 @@ pub fn print_details_text(r: &VpsRecord) -> io::Result<()> {
 ///
 /// The remote stdout and stderr are written verbatim, on purpose: they are the
 /// payload the caller asked for, and escaping them would corrupt it. Only the
-/// local labels around them are ours.
+/// local labels around them are ours. When bytes were not valid UTF-8, one localized
+/// warning goes to stderr, outside the command output.
 ///
 /// # Errors
 /// Any stdout write or flush failure, including `BrokenPipe` (exit 141 upstream).
@@ -289,7 +292,11 @@ pub fn print_execution_output(output: &ExecutionOutput) -> io::Result<()> {
     if output.truncated_stderr {
         writeln!(out, "(stderr was truncated)")?;
     }
-    out.flush()
+    out.flush()?;
+    if output.stdout_raw.is_some() || output.stderr_raw.is_some() {
+        print_warning(&crate::i18n::t(crate::i18n::Message::OutputNotUtf8));
+    }
+    Ok(())
 }
 
 /// Prints the health-check result as text.

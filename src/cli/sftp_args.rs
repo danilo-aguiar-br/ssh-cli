@@ -37,7 +37,7 @@ pub enum SftpAction {
         /// SSH authentication overrides.
         #[command(flatten)]
         auth: SshAuthArgs,
-        /// Timeout override in milliseconds (connect+transfer).
+        /// Deadline in milliseconds for the connection, and again for each file.
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
         /// JSON output (from global `--json`).
@@ -69,7 +69,7 @@ pub enum SftpAction {
         /// SSH authentication overrides.
         #[command(flatten)]
         auth: SshAuthArgs,
-        /// Timeout override in milliseconds (connect+transfer).
+        /// Deadline in milliseconds for the connection, and again for each file.
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
         /// JSON output (from global `--json`).

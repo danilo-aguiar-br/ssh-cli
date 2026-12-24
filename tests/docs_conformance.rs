@@ -1531,17 +1531,20 @@ fn claims_edit_name_emits_edited(line: &str) -> Option<&'static str> {
     .find(|phrase| line.contains(phrase))
 }
 
-/// Lines of a changelog that belong to the unreleased or 0.5.6 sections.
+/// Lines of a changelog that belong to the unreleased, 0.5.7 or 0.5.6 sections.
 ///
 /// Older sections record what a past release claimed and are exempt on purpose, the same
 /// way the neighbouring export test leaves history alone. The 0.5.6 section is NOT exempt:
-/// it is the one that describes the behaviour under test.
+/// it is the one that describes the behaviour under test. The 0.5.7 section is in scope
+/// because it describes the current release.
 fn current_changelog_lines(body: &str) -> Vec<(usize, &str)> {
     let mut in_scope = true;
     let mut out = Vec::new();
     for (idx, line) in body.lines().enumerate() {
         if line.starts_with("## [") {
-            in_scope = line.starts_with("## [Unreleased]") || line.starts_with("## [0.5.6]");
+            in_scope = ["## [Unreleased]", "## [0.5.7]", "## [0.5.6]"]
+                .iter()
+                .any(|heading| line.starts_with(heading));
         }
         if in_scope {
             out.push((idx + 1, line));

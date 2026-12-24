@@ -1,10 +1,10 @@
 # Multiplataforma
 
 
-> Fuja da cola SSH específica de cada sistema com um único binário Rust portátil.
+> Troque os remendos de SSH de cada sistema por um único binário Rust portátil.
 
 - Leia este documento em [Inglês (en)](CROSS_PLATFORM.md)
-- Linha de produto: 0.5.6
+- Linha de produto: 0.5.7
 
 
 ## A dor que você já conhece
@@ -49,13 +49,123 @@
 | Automação de navegador | Não se aplica | Sem descoberta de Chrome ou chromedriver, porque o produto é só SSH |
 
 
+## Dois sistemas em toda chamada
+### Máquina onde a CLI roda
+- A matriz de suporte acima fala só desta máquina, nunca do servidor acessado
+- A checagem para outros sistemas usa `--no-default-features`, então não cobre o cliente SSH real, que fica atrás da feature `ssh-real`
+- Windows e macOS: NÃO VALIDADO, porque a CLI nunca rodou em nenhum dos dois
+
+### Comportamento conforme o sistema dessa máquina
+- Só a coluna do Linux é de um sistema onde a CLI rodou, e as outras duas foram lidas no código: NÃO VALIDADO
+
+| Comportamento | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| `config.toml` que é um link seu | A gravação vai para o arquivo apontado, mantém o link e trava as duas pastas | Mesmo código do Linux | Nenhum link é seguido, e a gravação põe um arquivo comum no lugar dele |
+| `secrets.key` que é um link | O `secrets init --force` sai 64 | Mesmo código do Linux | Mesmo código do Linux |
+| Modo do que a CLI grava no perfil | `0600` para arquivo e `0700` para pasta | Mesmo código do Linux | Não existe modo, então quem decide é a ACL do perfil |
+| Arquivo do `--key` que o grupo ou outros podem acessar | Exit 64 | Mesmo código do Linux | Não é conferido |
+| Modo de um arquivo transferido | Enviado no upload e aplicado no download | Mesmo código do Linux | O `scp upload` anuncia `0644`, o `sftp upload` não envia nenhum e o download ignora o recebido |
+| Download ou export por cima de um link físico para um arquivo do perfil | Exit 64 | Mesmo código do Linux | Não é percebido |
+| Ctrl+C | Exit 130 | Mesmo código do Linux | Mesmo código do Linux |
+| SIGTERM | Exit 143 | Mesmo código do Linux | O sinal não existe |
+| Terminal fechado (SIGHUP) | Exit 129 depois de encerrar o comando remoto, e o `nohup` protege a chamada | Não é tratado: a CLI termina na hora e o comando remoto continua rodando | O sinal não existe, e o código não faz nada quando o console fecha |
+| Agente SSH | Socket Unix passado em `--agent-socket` ou guardado no host | Mesmo código do Linux | Named pipe, `\\.\pipe\openssh-ssh-agent` quando nenhum é passado |
+| Cofre do sistema | Secret Service | Keychain | Credential Manager |
+| FIFO local como destino de um download | Exit 64 | Mesmo código do Linux | Uma pasta de lá não guarda FIFO |
+| Envio de um arquivo local de `/proc` ou `/sys` | O `scp upload` sai com 64 para `/proc`, o `sftp upload` o envia, e os dois saem com 74 para `/sys` | Essas pastas não existem | Essas pastas não existem |
+| `durable` de um `scp download` | `true` quando a pasta foi gravada em disco | Mesmo código do Linux | Sempre `false` |
+
+- Os BSD seguem a coluna do macOS, com o Secret Service como cofre
+- O SIGHUP só é tratado onde o `/proc/self/status` informa que a chamada não começou com esse sinal ignorado, então um Linux sem `/proc` segue a coluna do macOS nessa linha
+- A lista de processos feita com o `ps`, o socket Unix do `--remote-socket`, e um FIFO ou um arquivo de `/proc` do outro lado dependem do servidor e não desta máquina
+
+### Servidor acessado
+- A CLI lê a identificação que o servidor envia quando a sessão SSH abre, e separa o OpenSSH do Windows, qualquer outro OpenSSH e qualquer outro servidor
+- Só o prefixo `SSH-2.0-OpenSSH_for_Windows` marca um servidor Windows, então outro servidor SSH no Windows recebe as regras de Unix
+- O `exec` envia o texto do comando como foi escrito em todo servidor, e o shell do servidor o interpreta
+- `sudo-exec` e `su-exec` são recusados em servidor Windows com exit 64, antes de a senha de elevação ser enviada, e em uma frota só aquele host falha
+- O `--description` não é enviado a um servidor Windows, porque `#` não é comentário no `cmd`
+- Em qualquer outro servidor esse comentário vai em uma linha própria antes do comando, então o número da linha nos erros do shell sobe 1
+- O `scp` põe o caminho em servidor Windows entre aspas duplas, e recusa um caminho com aspas duplas retas ou curvas, `%`, `$`, crase, `*`, `?`, `[` ou caracteres de controle, então use `sftp` para ele
+- O nome local de um arquivo baixado de um servidor Windows vem do texto depois da última `/` ou `\`
+- Um download de um servidor Windows ignora o modo recebido, por `scp` e por `sftp`, e mantém o modo do arquivo local existente ou o padrão do sistema
+- Um envio para um servidor Windows continua mandando o modo, e o servidor só liga ou desliga o atributo somente leitura, então um arquivo local somente leitura deve ficar somente leitura lá
+- A trava do exit 127 no `--step` não protege em servidor Windows, onde um comando que não existe devolve 1
+- O `scp` só reconhece um arquivo remoto ausente por uma mensagem em inglês, em qualquer servidor
+- Nenhuma regra de Windows acima rodou em servidor Windows real, no máximo contra um servidor simulado que envia a identificação do Windows, e nenhum servidor macOS foi acessado
+
+### Fim do comando remoto
+- Em timeout, SIGHUP, SIGINT ou SIGTERM a CLI encerra o comando remoto com TERM e depois KILL, com até 2 segundos para cada um, e um processo conhecido que continua vivo recebe um último KILL com mais 2 segundos
+- Depois de um timeout a resposta pode então chegar até 6 segundos além do prazo daquele comando
+- Um comando que obedece ao TERM em um servidor com carga normal responde em décimos de segundo depois do prazo
+- Quando só resta um processo solto com `setsid`, o aviso sai na hora e o resto desse tempo não é gasto
+- O texto que chega depois do prazo, enquanto a CLI encerra o comando, é descartado
+- O texto que o comando já tinha produzido não se perde: ele vai ao stdout como um resultado normal, com `exit_code` `null`, e o erro vem depois
+- Nesse resultado `truncated_stdout` e `truncated_stderr` valem `true` a menos que o servidor já tivesse avisado o fim da saída, como em um comando que fecha a própria saída e continua rodando
+- Em uma frota o host interrompido traz essa saída parcial no próprio resultado
+- A conexão com autenticação tem prazo próprio igual ao `--timeout`, e o comando e cada `--step` ganham outro inteiro
+- Uma conexão sem resposta do servidor por cerca de 60 segundos é encerrada com qualquer `--timeout`, enquanto um comando que só não imprime nada não é afetado, porque o servidor continua respondendo
+- Então o pior caso do processo de fora, por host, é `--timeout` × (1 + número de comandos) + 6 segundos
+- SIGHUP, SIGINT e SIGTERM começam isso na hora, sem esperar o prazo, e saem com 129, 130 e 143, e uma chamada iniciada com `nohup` ignora o SIGHUP
+- Para o SIGHUP isso vale só no Linux: no macOS e nos BSD o terminal fechado encerra a CLI na hora, sem encerrar o comando remoto, e um arquivo temporário pode sobrar
+- Esses sinais também valem na hora durante a conexão e a autenticação, quando ainda não há comando remoto para encerrar
+- Uma sessão que cai antes de o código de saída chegar é exit 74 com `error_code` `channel_failed`, `retryable: false` e `remote_process_may_be_running: true`
+- Em servidor Unix que se identifica como OpenSSH a CLI abre outros canais da mesma conexão, lista os processos do comando remoto com `ps`, e envia TERM e KILL a eles pelo número
+- Em `sudo-exec` e `su-exec` ela envia esses sinais com a mesma elevação, com a senha no stdin do canal, então o encerramento alcança os processos elevados
+- Quando essa elevação falha a CLI não tenta a senha de novo, e o erro traz `remote_process_may_be_running: true`
+- Uma senha recusada é tentada uma vez só por comando, mesmo quando o prazo vence durante a recusa, porque o encerramento só a envia de novo depois que o servidor a aceitou
+- Ela ainda pode contar como duas falhas no `sudo-exec`, porque o `sudo` pergunta de novo e encontra o fim da entrada, e como mais quando um programa auxiliar do login vira root sem sessão própria ou o `ps` do servidor não mostra o usuário real
+- Quando o `sudo` pede senha e a marca do `sudo-exec` só chega depois do prazo ou de um sinal de parada, a senha não é enviada e o comando não roda, mas o `sudo` conta uma falha de login na conta, mesmo com a senha certa, então aumente o `--timeout` antes de repetir, enquanto o `su-exec` não conta nenhuma
+- Com `--step` cada passo envia a senha de novo, então uma senha errada conta uma vez por passo
+- Nesse servidor o fim só é confirmado quando o canal fechou e mais uma listagem do servidor inteiro não mostra processo do comando, então um processo criado durante o encerramento também é encerrado
+- Um comando que termina sozinho antes do primeiro sinal conta como encerrado, o que ele deixou em segundo plano não é conferido, e o erro tem `retryable: false`, porque repetir faria ele rodar duas vezes
+- Quando o servidor não lista os processos a tempo, lista só uma parte deles ou não mostra nenhum do comando, o erro traz `remote_process_may_be_running: true` mesmo que o comando já tenha terminado, porque não há prova, e em um servidor muito carregado ou com rede lenta os 6 segundos do encerramento podem acabar antes do último KILL e deixar vivo um comando elevado, então confira no servidor antes de repetir
+- Um servidor que mostra parte dos processos do comando e esconde os outros ainda pode fazer a CLI informar um fim que não aconteceu
+- Em qualquer outro servidor a CLI envia só os sinais SSH, e um canal que fecha depois deles nunca confirma o fim, então um timeout traz sempre `remote_process_may_be_running: true`, a menos que o comando tenha terminado sozinho antes do primeiro sinal
+- Sem essa confirmação o erro traz `remote_process_may_be_running: true` e `retryable: false`, e o modo texto imprime um aviso
+- Um comando que começou e foi cortado pelo prazo ou por um sinal sai sempre com `retryable: false`, mesmo com o fim confirmado, porque parte do trabalho pode estar feita
+- Depois de um sinal em um host o envelope tem `error_code` `cancelled`, e um fim confirmado não imprime erro, só a saída parcial se houver
+- Uma frota parada por sinal imprime o lote em vez disso, com o aviso em cada host cujo fim não foi confirmado
+- Um segundo sinal, SIGINT ou SIGTERM, envia KILL e volta na hora em um host e em até cerca de 2 segundos na frota: o texto já recebido é mantido, o erro traz `remote_process_may_be_running: true` e o processo remoto pode continuar vivo
+- O encerramento não alcança um comando forçado que ignora o comando pedido, por exemplo com `ForceCommand`, e a consulta de processos executa esse comando forçado de novo
+- O `sudo-exec` e o `su-exec` só enviam a senha depois de uma marca que o servidor imprime antes do `sudo` ou do `su`, então um comando forçado que ignora o comando pedido não a recebe, e a chamada sai 74, com `remote_refused` quando esse comando acaba ou com `ssh_timeout` quando ele espera a entrada até o prazo
+- Um comando forçado que grava a entrada e repassa o comando pedido sem terminal ainda recebe a senha
+- Com um comando forçado, a saída 0 do `exec`, ou do `sudo-exec` sem senha, não prova que o comando pedido rodou, porque o código é o do comando forçado
+- Um comando forçado que só aceita um texto começado por `sudo` ou `su` recusa o `sudo-exec` e o `su-exec` com senha, porque um `echo` vem antes
+- Um comando forçado que roda o pedido dentro de um terminal, como o `script` e outros gravadores de sessão, não funciona com o `sudo-exec` e o `su-exec` com senha: a marca volta com outro fim de linha, então a senha não é enviada, de propósito, porque o terminal a repetiria na saída
+- Essa chamada sai 74, com `ssh_timeout` no prazo quando o `sudo` ou o `su` pede a senha, ou com `remote_refused` na hora quando o `sudo` não pede, e aí o comando já rodou, então apague a senha guardada com `vps edit <NAME> --clear-sudo-password`
+- Sem um `ps` que aceite `-A` e `-o` no servidor só os sinais SSH são enviados, então o erro traz sempre o aviso, a menos que o comando tenha terminado sozinho antes do primeiro sinal
+- Um servidor que não é OpenSSH dá a mesma resposta, e um servidor Dropbear encerra um único processo, então filhos de um comando composto podem sobrar
+- Em um `exec` comum com um `sudo` sem senha dentro, como em `exec host 'sudo x'`, o TERM chega ao `x` pelo próprio `sudo`, mas se o `x` ignorar o TERM ele pode sobrar, com o aviso, então prefira `sudo-exec`
+- O encerramento alcança também um processo com grupo de processos próprio na mesma sessão, como em `exec host 'cd /x && timeout 100 y'`
+- Em um `exec` comum um processo que você pôs em outra sessão, com `setsid` por exemplo, continua vivo de propósito, e o erro traz o aviso, a menos que ele já tivesse perdido o pai, como com `setsid -f`
+- Em `sudo-exec` e `su-exec` o encerramento alcança também um processo assim enquanto ele ainda descende do comando
+- Um processo da mesma sessão que perdeu o pai e tem um grupo próprio também continua vivo, e o erro traz o aviso
+- Um processo que passou para uma sessão própria e perdeu o pai antes de uma listagem o ver também pode escapar, sem o aviso, e também o que perdeu o pai e tem um grupo próprio onde o `ps` do servidor não mostra a sessão, como no macOS
+
+### Elevação e transferências no servidor
+- O `sudo-exec` põe `exec </dev/null; ` antes do comando quando envia uma senha, então o comando nunca a lê, e uma regra do `sudoers` com o texto exato do comando precisa incluir esse prefixo, e também a linha do comentário quando você passa `--description`
+- Quando o `sudo` não pede senha, o `log_input` no `sudoers` pode gravar no log do servidor a que a CLI enviou, então apague a guardada com `vps edit <NAME> --clear-sudo-password`
+- O `su-exec` põe `cat >/dev/null; ` antes do comando para esvaziar a entrada, então o comando não lê a senha, mas os arquivos de login do root, como o `.bashrc`, rodam antes disso e ainda podem lê-la
+- `sudo-rs`, BusyBox, o `su` do shadow, csh e fish no servidor: NÃO VALIDADO, porque nenhum comando desta versão rodou neles
+- Um equipamento que nunca envia código de saída dá `exit_status_missing`, com exit 74 e `retryable: false`
+- O `sftp upload` de um arquivo novo precisa de um servidor que aceite rename, e uma pasta que o recusa recebe a gravação direta, que pode deixar metade do arquivo depois de uma interrupção
+- O `scp` sempre grava direto no nome final, e um envio para um FIFO lá fica preso até o prazo
+- Depois desse prazo o `scp` do servidor ainda pode estar esperando no FIFO, e o erro não avisa, então confira no servidor antes de repetir
+- O `sftp` recusa com exit 64 um FIFO ou um dispositivo no servidor, e um servidor `sftp` que para de responder termina em `ssh_timeout`, porque o `--timeout` também limita a abertura da sessão
+- Dois envios por `scp` ao mesmo tempo para o mesmo arquivo podem os dois dar certo com o conteúdo misturado, então envie com outro nome e depois rode `exec` com `mv -f`
+- Cada transferência ou comando usa um canal, então o `--scp-file-concurrency` não pode passar do `MaxSessions` do servidor
+
+
 ## Criptografia e transporte (G-TLS)
-- A mesma pilha criptográfica em todo sistema suportado: SSH-2 pelo `russh` 0.65 sobre TCP simples com o backend `aws-lc-rs`
+- A mesma pilha criptográfica em todo sistema suportado: SSH-2 pelo `russh` 0.67 sobre TCP simples com o backend `aws-lc-rs`
+- Chaves RSA funcionam em arquivo e em agente, com 2048 bits ou mais e assinatura SHA-512 ou SHA-256, e o SHA-1 é recusado
 - O caminho opcional SSH-over-TLS, em que TLS é Transport Layer Security, cobre o TLS mútuo (mTLS) e o Automatic Certificate Management Environment (ACME), e usa `rustls` só com o provider `aws_lc_rs`
+- O SSH-over-TLS confia nas CAs públicas embutidas no binário e não no cofre de certificados do sistema, em todo sistema, e o `--tls-ca <PATH>` as troca pela sua própria CA naquele host
 - O `Cargo.toml` pede `rustls` 0.23.25, e `ssh-cli tls provider` imprime o piso de segurança como `min_rustls` 0.23.18
 - Compilar a partir do código-fonte exige um compilador C em todo sistema, porque o `aws-lc-sys` 0.47 compila os fontes C e assembly do AWS-LC
 - No Windows x86 e x86_64 essa compilação também exige o NASM, a menos que `AWS_LC_SYS_PREBUILT_NASM=1` escolha os objetos pré-compilados que vêm dentro do `aws-lc-sys`
-- A troca por um backend criptográfico em Rust puro foi tentada na 0.5.6 e revertida, porque o crates.io não tem backend em Rust puro para o `russh` 0.65 nem para o `instant-acme` 0.8
+- A troca por um backend criptográfico em Rust puro foi tentada na 0.5.6 e revertida, porque o crates.io não tinha backend em Rust puro para o `russh` 0.65 daquele release nem para o `instant-acme` 0.8
 - Pilhas proibidas: OpenSSL, `native-tls`, `libssh2-sys` e `ring`
 - Chaves de host: arquivo de confiança no primeiro uso (TOFU) na pasta de configuração da plataforma (`directories`, e XDG Base Directory ou XDG no Linux)
 - A compressão do canal SSH é só `none` (sem zlib) em todas as plataformas
@@ -67,32 +177,38 @@
 - Espere a configuração XDG em `~/.config/ssh-cli/` por padrão
 - A interface de linha de comando (CLI) cria uma pasta de configuração nova com modo `0700` e grava `config.toml` e `secrets.key` com modo `0600`
 - A cifragem em repouso padrão guarda os blocos cifrados no `config.toml`
-- Mantenha uma cópia offline de `secrets.key`
-- Com `--use-keyring` ou `secrets init --keyring` a chave primária vai para o Secret Service pelo zbus, que precisa de um barramento de sessão, e um cofre que não responde a uma escrita sai 69
+- Mantenha uma cópia offline de `secrets.key`, e faça uma cópia nova depois de cada `secrets init --force`
+- Com `--use-keyring` ou `secrets init --keyring` a chave primária vai para o Secret Service pelo zbus, que precisa de um barramento de sessão, e um cofre que não responde sai 69 em uma gravação, e em uma leitura que o `secrets.key` não consegue atender
+- Em uma máquina sem barramento de sessão e sem essas flags, a chave é criada no `secrets.key` como antes
+- Informe o socket do agente SSH com `--agent-socket <PATH>`, na chamada ou no registro do host, porque a CLI não lê o `SSH_AUTH_SOCK`
+- Quando o cofre do sistema trava sem responder, um SIGINT, SIGTERM ou SIGHUP faz a CLI esperar até 4 segundos por ele e sair com o código do sinal, sem envelope JSON, e as senhas guardadas continuam abrindo
 
 
 ## macOS
 - O mesmo caminho de instalação pelo cargo do Linux
 - Limpe a quarentena com `xattr -d com.apple.quarantine` quando o Gatekeeper bloquear o binário
 - Espere a configuração nas pastas de suporte a aplicativos do macOS resolvidas pelo `directories` 6
-- O cofre do sistema para a chave primária é o Keychain, escolhido por `--use-keyring` ou por `secrets init --keyring`, e os dois gravam na mesma entrada com escopo de perfil
+- O cofre do sistema para a chave primária é o Keychain, escolhido por `--use-keyring` ou por `secrets init --keyring`, e os dois gravam na mesma entrada, que é só daquele perfil
+- O agente SSH precisa do `--agent-socket <PATH>`, como no Linux
 - Só o `x86_64-apple-darwin` passa pela checagem de tipos de um gate, e o `aarch64-apple-darwin` não é coberto (veja a tabela de alvos)
 
 
 ## Windows
-- Instale pelo Rustup e pelo cargo numa toolchain suportada (versão mínima suportada do Rust, ou MSRV, 1.89, que o `russh` 0.65 exige)
+- Instale pelo Rustup e pelo cargo numa toolchain suportada (versão mínima suportada do Rust, ou MSRV, 1.89, que o `russh` 0.67 exige)
 - O cofre do sistema para a chave primária é o Credential Manager, alcançado pelos mesmos `--use-keyring` e `secrets init --keyring`
-- Na partida o binário define a code page 65001 (UTF-8) e habilita `ENABLE_VIRTUAL_TERMINAL_PROCESSING` para as cores ANSI no conhost e no PowerShell 5.1
-- Use os completamentos do PowerShell gerados por `ssh-cli completions powershell`
-- Um `~/` no início do caminho da chave se expande a partir de `HOME` e cai para `USERPROFILE`, mas caminhos explícitos são mais seguros
+- O agente SSH é alcançado por um named pipe, `\\.\pipe\openssh-ssh-agent` quando o `--agent-socket` não informa outro
+- Ao iniciar, o binário define a code page 65001 (UTF-8) e habilita `ENABLE_VIRTUAL_TERMINAL_PROCESSING` para as cores ANSI no conhost e no PowerShell 5.1
+- Use o autocompletar do PowerShell gerado por `ssh-cli completions powershell`
+- Um `~/` no início do caminho da chave vira a pasta de `HOME` ou, se ela não existir, a de `USERPROFILE`, mas caminhos explícitos são mais seguros
 - As pastas de configuração e de projeto vêm do `directories`
 - Use `ssh-cli vps doctor --json` para ver qual pasta de configuração venceu (`local.config_path` e `local.layer`)
-- Cada componente de caminho local tem no máximo 255 bytes
-- Um caminho total perto do legado `MAX_PATH` (260) é recusado, a menos que use o prefixo estendido `\\?\`
+- A CLI não recusa um caminho local longo: só o `ssh-cli doctor` confere o caminho do `config.toml`, e grava um aviso de log, visível com `-v`, quando um componente passa de 255 bytes
+- No Windows o mesmo aviso vem quando esse caminho inteiro chega perto do legado `MAX_PATH` (260) sem o prefixo estendido `\\?\`, e nenhum comando é recusado por isso
 - Nomes novos no registro de VPS são ASCII estrito: letras, dígitos, ponto, hífen e sublinhado, começando por alfanumérico, com no máximo 255 bytes
 - Os dispositivos reservados do Windows (`CON`, `NUL`, `COM1`, …) também são recusados, enquanto a leitura de um `config.toml` antigo continua tolerante
 - O Windows não tem chmod, então o modo `0700` não existe ali e a pasta de configuração depende da lista de controle de acesso (ACL) do perfil
 - O `doctor` omite `local.config_dir_permissions` no Windows e informa `local.config_dir_exposed` como `false`
+- Lá a CLI não confere quem pode ler o arquivo de chave privada do `--key`
 - O modo `0700` e a checagem de `getuid` só passaram pela checagem de tipos para Windows e macOS e nunca foram executados lá
 - Rode os scripts como `py -3 scripts/<name>.py`, porque os scripts `.sh` não existem mais
 
@@ -114,37 +230,41 @@
 ## Texto, nomes e UTF-8
 - O modo texto escapa caracteres de controle e bidirecionais como texto no estilo `\u{1b}` em todo sistema: mensagens, erros, `list`, `show`, `health-check`, `doctor` e saídas em lote
 - `sftp ls` e `sftp stat` também escapam `\n` e `\t` em nomes remotos
-- O JSON mantém os caracteres originais porque é para máquina, e a saída remota do `exec` segue crua por desenho
+- O JSON mantém os caracteres originais porque é para máquina, e a saída remota do `exec` não é escapada
+- Bytes remotos que não são UTF-8 válido viram caractere de substituição em `stdout` e `stderr`, e os bytes exatos vêm em `stdout_base64` e `stderr_base64`
+- O modo texto não tem campo para esses bytes, então imprime um aviso de que eles foram substituídos
 - Nomes novos de host aceitam só letras ASCII, dígitos, ponto, hífen e sublinhado em todo sistema
 - Um nome antigo com espaço, acento ou caractere de controle ainda carrega, e `vps rename '<old name>' <new name>` o repara
 - O `doctor` lista em `local.invalid_host_names` os nomes antigos que falham no conjunto estrito de caracteres
 - `tls mtls import --name` recusa caracteres de controle, de formatação e bidirecionais com exit 64, enquanto `serviço-1` continua aceito
-- Arquivos e configuração usam UTF-8, e o console do Windows muda para a code page 65001 na partida
+- Arquivos e configuração usam UTF-8, e o console do Windows muda para a code page 65001 quando a CLI inicia
 - Desligue as cores com `--no-color` em todo sistema, porque ele vence qualquer detecção de terminal
 
 
 ## Contêineres
 - Copie o binário para imagens distroless ou de distribuição sem Node
 - Persista a pasta de configuração (ou passe `--config-dir`) para guardar os hosts entre execuções (`config.toml`, `known_hosts`, `secrets.key`, `active`)
-- Mantenha a semântica de execução única
-- Não empacote a CLI como processo auxiliar de longa duração sem timeout de tunnel
+- Mantenha uma execução por chamada
+- Não use a CLI como processo auxiliar de longa duração sem um timeout no tunnel
 - Nunca embuta segredos reais ou `secrets.key` nas camadas da imagem
 - Os marcadores de ambiente (`/.dockerenv`, `/run/.containerenv`, `KUBERNETES_SERVICE_HOST`, `container=`) aparecem como `local.runtime.is_container` em `vps doctor --json`
 
 
 ## Diagnóstico do ambiente
 - `ssh-cli vps doctor --json` embute `local.runtime`: `os`, `arch`, `is_wsl`, `is_container`, `is_ci`, `is_termux`, `sandbox` (`flatpak` | `snap` | null)
-- A instalação sob Flatpak ou Snap emite um aviso na partida, porque o sistema de arquivos e o cofre podem ser outros
+- Uma execução sob Flatpak ou Snap grava um aviso de log, visível com `-v`, porque ali o sistema de arquivos e o cofre podem ser outros, e o `local.runtime.sandbox` diz o mesmo em JSON
 - A detecção nunca chama o shell (`uname` e `systemd-detect-virt` não são usados)
 
 
 ## Processos externos (G-PROC)
 - O código do produto nunca cria processos filhos locais: SSH, Secure Copy Protocol (SCP) e tunnels rodam dentro do processo pelo `russh`, então o host do agente não precisa de `ssh`, `scp` nem `ssh-keygen` do OpenSSH
 - A elevação remota empacota `sudo`/`su` + `sh -c` no host alvo só pelo canal SSH, com aspas e com as senhas no stdin do canal
+- Essa elevação é recusada quando o servidor se identifica como OpenSSH do Windows, porque esse empacotamento exige um servidor Unix
 - Isso não é `Command` local
 - Opcional na compilação: `git` em `build.rs` para o HEAD curto
 - O hash resolve na ordem env, git, `.commit_hash`, `unknown`
-- O arquivo guarda `<short hash> <version>` e só vale quando essa versão é a do pacote, então um arquivo velho dá `unknown`
+- O arquivo guarda `<short hash> <version>`, e quando essa versão não é a do pacote o hash sai como `<short hash>-dirty`
+- `unknown` só aparece quando não há env, nem git, nem arquivo válido
 - `Stdio` explícito null ou piped
 - Sem shell
 - Opcional nos testes: fixtures `ssh-keygen` para chaves OpenSSH reais
@@ -157,7 +277,7 @@
 
 
 ## Suporte a shell
-- Completamentos pelo `clap_complete`: Bash, Zsh, Fish, PowerShell, Elvish (`ssh-cli completions <shell>`)
+- Autocompletar pelo `clap_complete`: Bash, Zsh, Fish, PowerShell, Elvish (`ssh-cli completions <shell>`)
 - O Nushell não está no enum padrão `clap_complete::Shell`
 - Gere por ferramenta externa se precisar
 - Prefira listas argv explícitas nos ambientes de agente a avaliar texto de shell
@@ -167,8 +287,11 @@
 ## Caminhos de arquivo e XDG
 - Descubra o vencedor com `ssh-cli vps doctor --json` (inclui os campos `secrets_*`)
 - Sobrescreva com `--config-dir` (o produto não lê `SSH_CLI_HOME`)
-- Mantenha `known_hosts`, `active` e `secrets.key` como arquivos irmãos de `config.toml`
-- Escritas atômicas e flock protegem processos de execução única concorrentes na mesma configuração
+- Mantenha `known_hosts`, `active` e `secrets.key` na mesma pasta do `config.toml`
+- Fora do Windows um `config.toml` que é um link seu continua link: a gravação vai para o arquivo apontado, deixa um `config.toml.lock` naquela pasta também, e sai 74 sem mudar nada quando esse arquivo é de outro usuário ou não pode ser gravado
+- O `secrets init --force` sai 64 quando o `secrets.key` é um link, ou quando o `config.toml` é um link e a pasta do arquivo verdadeiro tem outra `secrets.key`
+- O `secrets.key.next` é a chave nova de uma troca interrompida e pode ser a única que abre o cadastro, então nunca o apague, e rode `secrets init --force` de novo para terminar a troca
+- Escritas atômicas e flock protegem chamadas ao mesmo tempo sobre a mesma configuração
 - Outro processo segurando `config.toml.lock` faz a CLI esperar `--lock-wait-ms` (padrão 5000) e depois sair 69
 - Sem `.env` do produto para segredos, idioma ou pasta de configuração
 - `locale show|set|clear` funciona em todas as plataformas (XDG e ProjectDirs pelo `directories`)
@@ -206,59 +329,107 @@
 - Verifique o destino com checksum
 - Sem `.env` do produto: só XDG, ProjectDirs, `--config-dir` e flags da CLI
 
-### Flags por folha (idênticas em toda plataforma)
-- Esta tabela é a mesma lista que `ssh-cli commands --json` publica, então flag que existe aqui existe em todo lugar
-- `vps add` e `vps edit` compartilham as flags de auth e de registro: `--host`, `--port`, `--user`, `--password`, `--password-stdin`, `--key`, `--key-passphrase`, `--key-passphrase-stdin`, `--sudo-password`, `--sudo-password-stdin`, `--su-password`, `--su-password-stdin`, `--tag`, `--timeout`
-- `vps add` e `vps edit` também carregam os limites de comando e as flags TLS: `--max-chars`, `--max-command-chars`, `--max-output-chars`, `--tls`, `--tls-sni`, `--tls-client-cert`, `--tls-client-key`, `--use-agent`, `--agent-socket`
-- Só `vps add` tem `--check`, que roda um `health-check` logo após registrar o host
-- Só `vps edit` tem as flags de limpeza `--clear-tags`, `--clear-sudo-password`, `--clear-su-password`, `--no-key`, `--no-agent-socket`, `--no-tls`, `--no-tls-sni`, `--no-tls-client-cert`, `--no-tls-client-key` e `--enable-sudo`
-- `vps list` recebe `--tag`, `vps import` recebe `--file` e `--allow-incomplete`, e `vps export` recebe `--output`, `--include-secrets` e `--i-understand-secrets-on-stdout`
-- `exec`, `sudo-exec` e `su-exec` recebem `--all`, `--hosts`, `--tags`, `--use-active`, `--use-agent`, `--agent-socket`, `--step`, `--description` e `--timeout`
-- `sudo-exec` acrescenta `--sudo-password` e `--sudo-password-stdin`, e `su-exec` acrescenta `--su-password` e `--su-password-stdin`
-- `health-check` recebe `--all`, `--hosts`, `--use-active`, `--use-agent`, `--agent-socket` e `--timeout`
-- `scp upload` e `scp download` recebem `--src` e `--dest`, mais `--all`, `--hosts` e o trio de auth
-- `sftp upload` e `sftp download` recebem `--recursive`, `--src` e `--dest`, mais `--all` e `--hosts`
-- `sftp ls`, `sftp mkdir`, `sftp rmdir`, `sftp rm`, `sftp stat` e `sftp rename` recebem só o trio de auth e `--timeout`
-- `tunnel` recebe `--reverse`, `--socks5`, `--remote-socket`, `--bind`, `--i-accept-network-exposure` e `--timeout-ms`
-- `secrets init` recebe `--keyring` e `--force`, e `--keyring` seleciona o mesmo store do global `--use-keyring`
-- `vps doctor` e o `doctor` da raiz recebem `--hosts` e `--probe-ssh`
-- `tls mtls import` recebe `--cert`, `--key` e `--name`
-- `tls acme account create` recebe `--contact`, `--staging` e `--force`, e `tls acme issue` recebe `--domain`, `--staging` e `--print-challenge`
-- As formas longas `--verbose` e `--quiet` são aceitas em todo lugar onde as curtas `-v` e `-q` são, e `--help` funciona em toda folha
+### Flags por comando (iguais em toda plataforma)
+- Esta tabela é a mesma lista que o `ssh-cli commands --json` publica, então uma flag que existe aqui existe em todo sistema
+- O conjunto de autenticação é `--password`, `--password-stdin`, `--key`, `--key-passphrase`, `--key-passphrase-stdin`, `--use-agent` e `--agent-socket`
+- As flags globais acima valem para todo comando, então a tabela não as repete
+
+| Comando | Argumentos | Conjunto de autenticação | Flags próprias |
+| --- | --- | --- | --- |
+| `ssh-cli vps add` | nenhum | sim | `--name`, `--host`, `--port`, `--user`, `--timeout`, `--max-command-chars`, `--max-output-chars`, `--max-chars`, `--sudo-password`, `--sudo-password-stdin`, `--su-password`, `--su-password-stdin`, `--disable-sudo`, `--tag`, `--tls`, `--tls-sni`, `--tls-client-cert`, `--tls-client-key`, `--tls-ca`, `--check` |
+| `ssh-cli vps list` | nenhum | não | `--tag` |
+| `ssh-cli vps remove` | `<NAME>` | não | nenhuma |
+| `ssh-cli vps rename` | `<NAME> <NEW_NAME>` | não | nenhuma |
+| `ssh-cli vps edit` | `<NAME>` | sim | `--name`, `--host`, `--port`, `--user`, `--timeout`, `--max-command-chars`, `--max-output-chars`, `--max-chars`, `--sudo-password`, `--sudo-password-stdin`, `--su-password`, `--su-password-stdin`, `--disable-sudo`, `--enable-sudo`, `--tls`, `--no-tls`, `--tls-sni`, `--tls-client-cert`, `--tls-client-key`, `--tls-ca`, `--tag`, `--clear-tags`, `--no-key`, `--no-agent-socket`, `--clear-sudo-password`, `--clear-su-password`, `--no-tls-sni`, `--no-tls-client-cert`, `--no-tls-client-key`, `--no-tls-ca` |
+| `ssh-cli vps show` | `<NAME>` | não | nenhuma |
+| `ssh-cli vps path` | nenhum | não | nenhuma |
+| `ssh-cli vps doctor` | nenhum | não | `--probe-ssh`, `--hosts` |
+| `ssh-cli vps export` | nenhum | não | `--include-secrets`, `--output`, `--i-understand-secrets-on-stdout` |
+| `ssh-cli vps import` | nenhum | não | `--file`, `--allow-incomplete` |
+| `ssh-cli connect` | `<NAME>` | não | nenhuma |
+| `ssh-cli exec` | `<VPS> <COMMAND>` | sim | `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, `--timeout`, `--description` |
+| `ssh-cli sudo-exec` | `<VPS> <COMMAND>` | sim | `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, `--sudo-password`, `--sudo-password-stdin`, `--timeout`, `--description` |
+| `ssh-cli su-exec` | `<VPS> <COMMAND>` | sim | `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, `--su-password`, `--su-password-stdin`, `--timeout`, `--description` |
+| `ssh-cli scp upload` | `[VPS] [LOCAL] [REMOTE]...` | sim | `--all`, `--hosts`, `--src`, `--dest`, `--timeout` |
+| `ssh-cli scp download` | `[VPS] [REMOTE] [LOCAL]...` | sim | `--all`, `--hosts`, `--src`, `--dest`, `--timeout` |
+| `ssh-cli sftp upload` | `[VPS] [LOCAL] [REMOTE]...` | sim | `--all`, `--hosts`, `--src`, `--dest`, `--recursive`, `--timeout` |
+| `ssh-cli sftp download` | `[VPS] [REMOTE] [LOCAL]...` | sim | `--all`, `--hosts`, `--src`, `--dest`, `--recursive`, `--timeout` |
+| `ssh-cli sftp ls` | `<VPS_NAME> <REMOTE>` | sim | `--timeout` |
+| `ssh-cli sftp mkdir` | `<VPS_NAME> <REMOTE>` | sim | `--timeout` |
+| `ssh-cli sftp rmdir` | `<VPS_NAME> <REMOTE>` | sim | `--timeout` |
+| `ssh-cli sftp rm` | `<VPS_NAME> <REMOTE>` | sim | `--timeout` |
+| `ssh-cli sftp stat` | `<VPS_NAME> <REMOTE>` | sim | `--timeout` |
+| `ssh-cli sftp rename` | `<VPS_NAME> <FROM> <TO>` | sim | `--timeout` |
+| `ssh-cli tunnel` | `<VPS_NAME> <LOCAL_PORT> [REMOTE_HOST] [REMOTE_PORT]` | sim | `--socks5`, `--remote-socket`, `--reverse`, `--timeout-ms`, `--bind`, `--i-accept-network-exposure` |
+| `ssh-cli health-check` | `[VPS_NAME]` | sim | `--all`, `--hosts`, `--use-active`, `--timeout` |
+| `ssh-cli secrets status` | nenhum | não | nenhuma |
+| `ssh-cli secrets init` | nenhum | não | `--keyring`, `--force` |
+| `ssh-cli secrets reencrypt` | nenhum | não | nenhuma |
+| `ssh-cli completions` | `<SHELL>` | não | nenhuma |
+| `ssh-cli commands` | nenhum | não | nenhuma |
+| `ssh-cli schema` | `[NAME]` | não | nenhuma |
+| `ssh-cli doctor` | nenhum | não | `--probe-ssh`, `--hosts` |
+| `ssh-cli locale show` | nenhum | não | nenhuma |
+| `ssh-cli locale set` | `<LOCALE>` | não | nenhuma |
+| `ssh-cli locale clear` | nenhum | não | nenhuma |
+| `ssh-cli tls provider` | nenhum | não | nenhuma |
+| `ssh-cli tls paths` | nenhum | não | nenhuma |
+| `ssh-cli tls mtls list` | nenhum | não | nenhuma |
+| `ssh-cli tls mtls import` | nenhum | não | `--name`, `--cert`, `--key` |
+| `ssh-cli tls mtls show` | `<NAME>` | não | nenhuma |
+| `ssh-cli tls mtls remove` | `<NAME>` | não | nenhuma |
+| `ssh-cli tls acme account create` | nenhum | não | `--staging`, `--contact`, `--force` |
+| `ssh-cli tls acme account show` | nenhum | não | nenhuma |
+| `ssh-cli tls acme issue` | nenhum | não | `--domain`, `--staging`, `--print-challenge` |
+| `ssh-cli tls acme complete` | nenhum | não | `--domain` |
+| `ssh-cli tls acme status` | nenhum | não | `--domain` |
+| `ssh-cli tls acme list` | nenhum | não | nenhuma |
+
+- Estas flags são obrigatórias: `--name`, `--host` e `--user` no `vps add`, `--file` no `vps import`, `--timeout-ms` no `tunnel`, `--name`, `--cert` e `--key` no `tls mtls import`, `--contact` no `tls acme account create`, e `--domain` no `tls acme issue` e no `tls acme complete`
+- O `--key` do `tls mtls import` é a chave privada do certificado, enquanto o do conjunto de autenticação é a chave SSH
+- O `--check` do `vps add` roda um `health-check` logo depois de cadastrar o host
+- O `--max-chars` é o alias legado do `--max-command-chars`
+- O `--keyring` do `secrets init` escolhe o mesmo cofre da flag global `--use-keyring`
+- As formas longas `--verbose` e `--quiet` são aceitas em todo lugar onde as curtas `-v` e `-q` são, e o `--help` funciona em todo comando
 
 
 ## Portabilidade dos modos de tunnel
 - Os quatro modos de `tunnel` existem em todo sistema suportado: encaminhamento local padrão, `--reverse`, `--socks5` e `--remote-socket`
-- `--remote-socket <PATH>` nomeia um socket Unix no servidor, não nesta máquina, então o cliente pode rodar no Windows: localmente ele só fala TCP e pede ao servidor que alcance o socket
+- `--remote-socket <PATH>` nomeia um socket Unix no servidor, não nesta máquina: localmente a CLI só fala TCP e pede ao servidor que alcance o socket
 - O que decide o `--remote-socket` é o suporte do servidor à extensão `direct-streamlocal@openssh.com`, detectada no protocolo em vez de adivinhada pela plataforma local
-- Cliente Windows contra servidor OpenSSH Linux funciona
-- Cliente Linux contra servidor sem a extensão não
+- Em um servidor sem essa extensão o modo não funciona, seja qual for o cliente
+- O modo a partir de um cliente Windows não foi validado contra nenhum servidor
 - `--remote-socket` valida somente o que não pode ser válido em host POSIX algum: caminho vazio, caminho relativo ou byte NUL embutido, cada um com exit 64
 - Checar a existência local seria errado, porque o caminho pertence a um sistema de arquivos que esta máquina não vê
 - `--socks5` abre uma escuta TCP local e fala RFC 1928 CONNECT sem autenticação, então não depende de plataforma alguma
 - `--reverse` pede ao servidor que escute
-- Se o servidor permite esse bind é governado por `GatewayPorts` e `AllowTcpForwarding` dele, que são configurações do servidor e não traço da plataforma do cliente
+- Quem decide se o servidor permite esse bind são o `GatewayPorts` e o `AllowTcpForwarding` dele, que são configurações do servidor e não uma característica da plataforma do cliente
 - O `--bind` local é lido como endereço IP pelo clap em todo sistema, então um erro de digitação falha com exit 2 antes de qualquer negociação SSH
 - Qualquer bind roteável exige `--i-accept-network-exposure` em toda plataforma
+- Um túnel reverso pedido em loopback (`localhost`, `::1` ou qualquer endereço de 127.0.0.0/8) dispensa essa flag e recusa conexões de fora, mesmo quando `GatewayPorts yes` faz o servidor escutar na rede
 - O bind remoto sob `--reverse` é comparado como texto, e não lido como IP (a RFC 4254 admite nomes e o texto vazio), então um erro de digitação ali dá exit 64 da guarda de exposição
 - Os dois comportamentos são idênticos em toda plataforma, porque nenhuma das checagens consulta o sistema do host
 - Note também que `--bind` é aceito e então ignorado sob `--reverse` em toda plataforma
 
 
-## Portabilidade SCP / SFTP
+## Portabilidade do SCP
 - SCP é somente arquivos regulares em toda plataforma (sem transferência recursiva de diretório)
 - Use `sftp upload|download --recursive` para árvores (sem seguir link simbólico)
 - Downloads com falha ou em andamento usam um caminho irmão terminado em `.ssh-cli.partial` e depois renomeiam para o lugar (padrão atômico igual em toda plataforma)
+- `kill -9`, rede morta, um segundo sinal ou, fora do Linux, um terminal fechado podem deixar um arquivo com esse sufixo nesta máquina ou, depois de um `sftp upload`, na pasta do servidor, então apague-o quando nenhuma transferência estiver rodando
 - O upload envia em blocos de 32 KiB em todo sistema (evita carregar o arquivo inteiro na RAM)
 - A preservação de mtime e modo segue o estilo OpenSSH com o `-p` remoto e a linha `T`
-- No Unix as APIs locais de permissão aplicam os modos
-- No Windows os bits de permissão podem não bater com o octal do Unix, então não assuma fidelidade completa à ACL POSIX
+- Quando a CLI roda em Unix, as APIs locais de permissão aplicam o modo recebido de um servidor Unix
+- Quando o servidor se identifica como OpenSSH do Windows, o modo recebido é ignorado e o arquivo local mantém o modo anterior ou o padrão do sistema
+- Quando a CLI roda no Windows, os bits de permissão podem não bater com o octal do Unix, então não conte com fidelidade completa à ACL POSIX
+- O `scp upload` de um arquivo local que anuncia tamanho 0 e tem conteúdo, como em `/proc` no Linux, sai 64 e deixa o arquivo do servidor como estava, enquanto o `sftp upload` envia o conteúdo
+- Um arquivo de `/sys` tem menos conteúdo do que anuncia, então os dois envios saem com 74 e `retryable: false`, e o arquivo do servidor pode ficar mudado, por `scp`, e por `sftp` quando ele já existia lá
 - Use a linha de produto 0.5.3 como piso para SFTP em toda plataforma (integridade de upload G1)
 - Verifique o destino com checksum
 - A matriz de SSH real E01–E21 (E10–E14 SCP, E17/E18 checksum e árvore SFTP, E19/E20 redução do payload, E21 rotação do keyring num profile vivo) em `scripts/e2e_real_ssh.py` é validada principalmente em hosts Linux
 - `--local-sshd` é só Unix, e no Windows o script para com `FAIL E00: --local-sshd is Unix-only`
 - Prefira um `sshd` local ou uma VPS descartável
-- Nunca execute tempestades de falha de autenticação em hosts de produção (banimentos fail2ban)
+- Nunca repita falhas de autenticação em série em hosts de produção (o fail2ban bane o endereço)
 
 
 ## Desempenho por alvo
@@ -281,20 +452,27 @@
 - Leia os contratos de máquina só do stdout
 - Trate o tracing em stderr como log fora do contrato
 - Os envelopes de erro JSON usam stderr quando o modo JSON está ativo
-- Os auxiliares de E2E com SSH real ficam em `scripts/e2e_real_ssh.py` (sem vazamento de segredo, só local, E01–E21, nunca tempestades de autenticação em produção)
+- Os auxiliares de E2E com SSH real ficam em `scripts/e2e_real_ssh.py` (sem vazamento de segredo, só local, E01–E21, nunca falhas de autenticação em série em produção)
 - O carimbo de `ssh-cli --version` (versão do `Cargo` + hash git + `-dirty` opcional) é igual em todo sistema
 - Sem `.env` do produto: só XDG, `--config-dir` e flags da CLI
 
 
 ## Matriz local de vários sistemas (G-E2E-18)
-- Código do produto: módulos `src/platform/{linux,macos,windows}.rs`, e o comportamento de cada sistema é validado localmente
+- Código do produto: módulos `src/platform/{linux,macos,windows}.rs`, e só o comportamento do Linux é validado por execução local
+- O código de Windows e macOS só passa por checagem de tipos
 - Binários de várias arquiteturas via `scripts/dist_multiarch.py` (flags `--targets`, `--out-dir`, `--jobs`, `py -3` no Windows e `Cross.toml`) quando o `cross` ou um linker cruzado local com sysroot estiverem instalados
 - Todo gate é um script local rodado à mão, e os mantenedores validam principalmente em Linux
 - Confira as notas de tamanho de caminho e de socket do agente no macOS e no Windows antes de criar a tag de um release
 
 
 ## Notas de release
-- Só as entradas da 0.5.6 descrevem o comportamento atual, as entradas mais antigas são história
+- Só as entradas da 0.5.7 e da 0.5.6 descrevem o comportamento atual, as entradas mais antigas são história
+### 0.5.7 — servidor acessado
+- As regras que dependem do servidor acessado estão na seção "Dois sistemas em toda chamada"
+- O que depende da máquina onde a CLI roda está na tabela "Comportamento conforme o sistema dessa máquina"
+- O `exec` não embrulha mais o comando em `sh -c`, que um servidor Windows não tem
+- Reconhecer um servidor OpenSSH do Windows muda a elevação, o `--description`, os caminhos do `scp`, o modo dos downloads e os nomes dos arquivos locais
+- Windows e macOS não foram validados, nem como máquina onde a CLI roda nem como servidor acessado
 ### 0.5.6 — keyring e contrato
 - O keyring compila um cofre real nos três sistemas: Keychain no macOS, Credential Manager no Windows e Secret Service por zbus nos demais alvos unix
 - Um cofre indisponível sai 69 em toda plataforma em vez de responder sucesso, então uma máquina sem barramento de sessão informa a verdade
@@ -302,14 +480,14 @@
 - O binário release Linux x86_64 instalado mede 9048976 bytes com sha256 `a4c2079731cbbd8dc4a0d212baa87e904d5d507ff458f6726de96599cd728536`
 - macOS e Windows seguem só com checagem de tipos, porque a bateria roda em Linux
 ### 0.5.6 — fechamento da auditoria
-- A âncora TLS descarta a cadeia destituída `emSign ECC Root CA - G3`, e `scripts/check_advisory_hits.py` reprova a bateria quando um advisory alcança o lockfile
-- Payload de objeto único aceita `--select` e `--truncate-content`, e um array nu reduzido relata a contagem em stderr
+- A lista de CAs do TLS deixa de fora a `emSign ECC Root CA - G3`, que perdeu a confiança, e o `scripts/check_advisory_hits.py` reprova a bateria quando um aviso de segurança alcança o lockfile
+- Um resultado de um só registro aceita `--select` e `--truncate-content`, e uma lista reduzida sem envelope informa a contagem no stderr
 - Nenhuma mudança específica de plataforma: os mesmos três alvos compilam e passam os mesmos gates
 - A migração para criptografia em Rust puro foi revertida, então o provider TLS continua `aws_lc_rs` e compilar do código-fonte ainda exige um compilador C
-### 0.5.6 — edição e rename
+### 0.5.6 — edição e renomeação
 - `vps rename <NAME> <NEW_NAME>` e `vps edit <NAME> --name <NEW>` mudam o nome do host nativamente, com as credenciais intactas
-- O registro sela cada segredo sem dado associado, então ele continua legível sob o nome novo
-- Cada gravação sela de novo com nonce novo, o que é normal e nunca toca o texto em claro
+- O registro cifra cada segredo sem dado associado, então ele continua legível sob o nome novo
+- Cada gravação cifra de novo com nonce novo, o que é normal e nunca muda o texto em claro
 - Isso substitui o desvio export/edit/import, que descartava a autenticação por agente em silêncio porque o export não carregava campo de agente
 - Oito flags de limpeza removem o campo em vez de sobrescrevê-lo
 - `--dry-run` cobre os dois verbos
@@ -323,17 +501,17 @@
 ### 0.5.5 — release de segurança de designação de alvo
 - Corrige GAP-SSH-EXEC-ARGC-001: `exec`/`sudo-exec`/`su-exec` decidiam o host alvo pela contagem de posicionais
 - Assim `exec <HOST> --step <CMD>` executava o nome do host como binário remoto no host que `connect` selecionara por último
-- QUEBRA DE COMPATIBILIDADE: um único posicional agora é erro de uso
+- BREAKING: um único posicional agora é erro de uso
 - Alcance o marcador ativo com a nova `--use-active <COMMAND>`
 - O envelope de host único ganhou `target_resolved` e `target_source`, então ligue os consumidores novos a esses campos
 - `host_resolved` e `host_source` são os aliases de leitura da 0.5.5
-- O envelope também ganhou `active_fallback`, e o `doctor` passa a reportar `local.active_vps`
+- O envelope também ganhou `active_fallback`, e o `doctor` passou a informar `local.active_vps`
 
 ### 0.5.4 — release de segurança e de uso nativo por agentes
 - Corrige uma negação de serviço (DoS) remota antes da autenticação no banner SSH (A1)
 - Impede que bits setuid enviados pelo servidor caiam no arquivo baixado (A3)
 - Fecha a janela de leitura pública em chaves privadas ACME/mTLS (A2)
 - Adiciona flags de redução de payload aplicadas antes da serialização: `--select`, `--filter`, `--limit`, `--sort`, `--dedupe-by`, `--count-only`, `--truncate-content`, `--max-output-bytes`
-- QUEBRA DE COMPATIBILIDADE: falha parcial em vários hosts agora sai com exit 1 (era 65)
-- QUEBRA DE COMPATIBILIDADE: `--bind` fora do loopback exige `--i-accept-network-exposure`
+- BREAKING: falha parcial em vários hosts agora sai com exit 1 (era 65)
+- BREAKING: `--bind` fora do loopback exige `--i-accept-network-exposure`
 - Novo evento `tunnel_closed`

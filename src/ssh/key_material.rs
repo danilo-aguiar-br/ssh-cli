@@ -18,12 +18,16 @@ use crate::errors::{SshCliError, SshCliResult};
 ///
 /// # Errors
 ///
-/// Returns [`SshCliError::InvalidArgument`] when group/other bits are set.
+/// Returns [`SshCliError::FileNotFound`] when the key does not exist and
+/// [`SshCliError::InvalidArgument`] when group/other bits are set.
 pub fn ensure_private_key_permissions(path: &Path) -> SshCliResult<()> {
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => SshCliError::FileNotFound(path.display().to_string()),
+        _ => SshCliError::Io(e).at_path("read", path),
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(path).map_err(SshCliError::Io)?;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(SshCliError::InvalidArgument(format!(
@@ -35,7 +39,7 @@ pub fn ensure_private_key_permissions(path: &Path) -> SshCliResult<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = meta;
     }
     Ok(())
 }

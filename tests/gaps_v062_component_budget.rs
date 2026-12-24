@@ -70,19 +70,9 @@ const HARD_BUDGET: usize = 600;
 /// Format: (path relative to `src/`, frozen cap, why splitting is not obviously
 /// better than leaving it whole).
 const DECLARED_EXCEPTIONS: &[(&str, usize, &str)] = &[
-    (
-        "ssh/sftp_session.rs",
-        810,
-        "one cohesive SFTP protocol implementation; splitting moves the wire \
-         sequence across files without reducing real coupling",
-    ),
-    (
-        "errors.rs",
-        722,
-        "single error taxonomy; the enum and its exit-code/class/retryable/layer \
-         tables must stay exhaustive in one place (the suggestion table moved to \
-         src/errors/suggestion.rs)",
-    ),
+    // `ssh/sftp_session.rs` (783) and `errors.rs` (722) were here. Uploads moved to
+    // `ssh/sftp_upload.rs` and folder trees to `ssh/sftp_tree.rs`; the unit tests, the layer
+    // table and the batch verdicts of the errors moved to sibling files. Both now fit.
     // `secrets.rs` (748), `cli/mod.rs` (637), `vps/model.rs` (699) and `cli/dispatch.rs` (620)
     // were here. Their unit-test modules, the tunnel-mode resolver, the process-wide flags and the
     // locale handler moved to sibling files, so all four now measure under `HARD_BUDGET`.

@@ -13,21 +13,15 @@ use super::{
     apply_overrides, build_connection_config, load, resolve_config_path, validate_command_length,
 };
 use crate::cli::OutputFormat;
-use crate::errors::{finish_batch, SshCliError};
+use crate::errors::{finish_batch, HostVerdict, SshCliError, SshCliResult};
 use crate::output;
 use crate::ssh::client::{ExecutionOutput, SshClient, SshClientTrait};
-use crate::ssh::packing::{append_description, pack_su, pack_sudo, PackedCommand};
+use crate::ssh::packing::{append_description, Elevation};
 use crate::vps::model::{effective_limit, VpsRecord};
 use anyhow::Result;
 use secrecy::SecretString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Common remote execution options.
-///
-/// G-SECDEV-02: password fields are [`SecretString`] so zeroize-on-drop applies
-/// through multi-host clone/fan-out (secrecy 0.10 `SecretString: Clone`).
-///
-/// G-TYPE-18/19: `timeout` is [`crate::domain::TimeoutMs`]; `steps` are [`crate::domain::RemoteCommand`].
 mod elevation;
 mod fleet;
 mod single;
@@ -38,8 +32,11 @@ pub(crate) use fleet::run_exec_all;
 pub use single::{run_exec, run_exec_with_client};
 // The step engine is shared: `sudo-exec` / `su-exec` reuse it verbatim so the
 // three elevation paths cannot drift in how they sequence steps (DRY).
-pub(crate) use single::{run_prepared_steps, step_labels, PreparedStep};
-pub(crate) use types::{cancelled_err, expect_single, ExecKind};
+pub(crate) use single::{run_steps, step_labels};
+pub(crate) use types::{
+    cancelled_err, connect_vps, expect_single, is_step_zero_not_found, refuse_elevation_on_windows,
+    ExecKind,
+};
 pub use types::{ExecOptions, HostExecResult};
 
 /// Step-execution tests.
@@ -98,6 +95,8 @@ mod tests {
                 truncated_stdout: false,
                 truncated_stderr: false,
                 duration_ms: 1,
+                stdout_raw: None,
+                stderr_raw: None,
             })
         });
         mock.expect_disconnect().returning(|| Ok(()));
@@ -184,6 +183,8 @@ mod tests {
                 truncated_stdout: false,
                 truncated_stderr: false,
                 duration_ms: 1,
+                stdout_raw: None,
+                stderr_raw: None,
             })
         });
         mock.expect_disconnect().returning(|| Ok(()));
@@ -242,6 +243,8 @@ mod tests {
                 truncated_stdout: false,
                 truncated_stderr: false,
                 duration_ms: 1,
+                stdout_raw: None,
+                stderr_raw: None,
             })
         });
         mock.expect_disconnect().returning(|| Ok(()));
@@ -293,6 +296,8 @@ mod tests {
                 truncated_stdout: false,
                 truncated_stderr: false,
                 duration_ms: 1,
+                stdout_raw: None,
+                stderr_raw: None,
             })
         });
         mock.expect_disconnect().returning(|| Ok(()));

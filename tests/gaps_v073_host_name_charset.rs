@@ -443,25 +443,23 @@ fn import_lists_every_invalid_name_at_once_and_imports_nothing() {
 }
 
 /// Writes the two PEM files `tls mtls import` reads, returning their paths.
+///
+/// The import refuses a key that does not belong to the certificate, so the pair is real.
+#[cfg(feature = "tls")]
 fn write_pem_fixtures(tmp: &TempDir) -> (String, String) {
     let cert = tmp.path().join("client.pem");
     let key = tmp.path().join("client.key");
-    std::fs::write(
-        &cert,
-        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
-    )
-    .expect("write cert");
-    std::fs::write(
-        &key,
-        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
-    )
-    .expect("write key");
+    let pair =
+        rcgen::generate_simple_self_signed(vec!["client.test".to_owned()]).expect("generate pair");
+    std::fs::write(&cert, pair.cert.pem()).expect("write cert");
+    std::fs::write(&key, pair.signing_key.serialize_pem()).expect("write key");
     (
         cert.to_string_lossy().into_owned(),
         key.to_string_lossy().into_owned(),
     )
 }
 
+#[cfg(feature = "tls")]
 #[test]
 #[serial]
 fn mtls_import_refuses_control_and_bidi_names_and_creates_no_directory() {
@@ -502,6 +500,7 @@ fn mtls_import_refuses_control_and_bidi_names_and_creates_no_directory() {
     }
 }
 
+#[cfg(feature = "tls")]
 #[test]
 #[serial]
 fn mtls_import_still_accepts_an_accented_identity_name() {

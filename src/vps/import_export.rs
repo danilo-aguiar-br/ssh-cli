@@ -6,10 +6,11 @@
 //! Workload: **local disk + optional secret materialization**. Sequential justified:
 //! single atomic write path; concurrent import would race flock/rename.
 
-use super::config_io::lock_config;
-use super::model;
+use super::config_io::{lock_config, registry_toml};
+use super::model::{self, VpsRecord};
 use super::{load, validate_key_path_exists, write_atomic, ConfigFile};
 use crate::cli::OutputFormat;
+use crate::domain::secret_nonempty;
 use crate::errors::{SshCliError, SshCliResult};
 use anyhow::Result;
 use secrecy::SecretString;
@@ -36,6 +37,10 @@ pub(super) fn run_export(
             )
             .into());
         }
+    }
+
+    if let Some(out_path) = output {
+        crate::fs_perm::refuse_special_destination(out_path)?;
     }
 
     let file = load(path)?;
@@ -67,8 +72,7 @@ pub(super) fn run_export(
         let text = serde_json::to_string(&envelope)?;
         text.into_bytes()
     } else {
-        let text = toml::to_string_pretty(&export)?;
-        text.into_bytes()
+        registry_toml(path, &export)?.as_bytes().to_vec()
     };
 
     if let Some(out_path) = output {
@@ -109,7 +113,8 @@ pub fn parse_import_payload(text: &str) -> SshCliResult<ConfigFile> {
     if trimmed.starts_with('{') {
         parse_import_json(trimmed)
     } else {
-        let file: ConfigFile = crate::validation::from_toml_str(text)?;
+        let (file, _) =
+            crate::secrets::open_sealed(|| crate::validation::from_toml_str::<ConfigFile>(text))?;
         reject_invalid_names(file.hosts.keys())?;
         Ok(file)
     }
@@ -163,6 +168,76 @@ fn parse_import_json(text: &str) -> SshCliResult<ConfigFile> {
     })
 }
 
+/// Refuses an import that would replace a host by one that lost a credential or that
+/// allows sudo again.
+///
+/// A redacted export carries no secret, so importing it over the host it came from would
+/// erase them in silence. A host has one login method, so a file that brings another one
+/// replaces it on purpose, and the passphrase of a key that left goes with it.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] naming the host and what the file does not bring.
+fn refuse_unsafe_replacement(existing: &VpsRecord, imported: &VpsRecord) -> SshCliResult<()> {
+    if existing.disable_sudo && !imported.disable_sudo {
+        return Err(SshCliError::InvalidArgument(format!(
+            "import would allow sudo again on host '{0}'; to allow it on purpose, run \
+             `vps edit {0} --enable-sudo` first; nothing was imported",
+            existing.name
+        )));
+    }
+    let stored = |secret: &Option<SecretString>| secret.as_ref().is_some_and(secret_nonempty);
+    let filled = |text: &Option<String>| text.as_ref().is_some_and(|t| !t.trim().is_empty());
+    let no_login = !(imported.has_password() || imported.has_key() || imported.use_agent);
+    let lost: Vec<&str> = [
+        ("password", no_login && existing.has_password()),
+        ("private key path", no_login && existing.has_key()),
+        ("agent login", no_login && existing.use_agent),
+        (
+            "key passphrase",
+            existing.key_path == imported.key_path
+                && stored(&existing.key_passphrase)
+                && !stored(&imported.key_passphrase),
+        ),
+        (
+            "sudo password",
+            stored(&existing.sudo_password) && !stored(&imported.sudo_password),
+        ),
+        (
+            "su password",
+            stored(&existing.su_password) && !stored(&imported.su_password),
+        ),
+        ("TLS", existing.tls && !imported.tls),
+        (
+            "TLS server name",
+            filled(&existing.tls_sni) && !filled(&imported.tls_sni),
+        ),
+        (
+            "TLS client certificate",
+            filled(&existing.tls_client_cert) && !filled(&imported.tls_client_cert),
+        ),
+        (
+            "TLS client key",
+            filled(&existing.tls_client_key) && !filled(&imported.tls_client_key),
+        ),
+        (
+            "TLS CA certificate",
+            filled(&existing.tls_ca) && !filled(&imported.tls_ca),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(what, is_lost)| is_lost.then_some(what))
+    .collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(SshCliError::InvalidArgument(format!(
+        "import would replace host '{}' and lose what the file does not bring: {}; use an export \
+         made with --include-secrets, or remove the host first; nothing was imported",
+        existing.name,
+        lost.join(", ")
+    )))
+}
+
 /// Import hosts from TOML/JSON file.
 pub(super) fn run_import(
     path: &Path,
@@ -173,15 +248,14 @@ pub(super) fn run_import(
     // Cap import file size (same ceiling as config.toml — OOM hygiene).
     // A missing file is permanent (exit 66), not a retryable I/O error: retrying the
     // same path cannot make it appear.
-    let text =
-        crate::paths::read_text_capped(file, crate::paths::MAX_CONFIG_TOML_BYTES).map_err(|e| {
-            match e.kind() {
-                std::io::ErrorKind::NotFound => {
-                    SshCliError::FileNotFound(file.display().to_string())
-                }
-                _ => SshCliError::Io(e),
-            }
-        })?;
+    let source = file.to_path_buf();
+    let text = super::read_or_cancel("import_reader", move || {
+        crate::paths::read_text_capped(&source, crate::paths::MAX_CONFIG_TOML_BYTES)
+    })?
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => SshCliError::FileNotFound(file.display().to_string()),
+        _ => SshCliError::Io(e),
+    })?;
     let imported = parse_import_payload(&text)?;
     // The lock spans load → merge → save. Loading first and saving later loses
     // an update whenever a peer commits between the two: the import wrote a map
@@ -214,7 +288,13 @@ pub(super) fn run_import(
                 "host '{name}' has invalid TLS options in import: {err}"
             ))
         })?;
-        match v.validate() {
+        let verdict = v.validate();
+        if verdict.is_ok() || allow_incomplete {
+            if let Some(existing) = current.hosts.get(name.as_str()) {
+                refuse_unsafe_replacement(existing, &v)?;
+            }
+        }
+        match verdict {
             Ok(()) => {
                 let replaced = current.hosts.insert(name.as_str().to_owned(), v).is_some();
                 if replaced {

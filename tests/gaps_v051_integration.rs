@@ -16,6 +16,13 @@ fn cmd(tmp: &TempDir) -> Command {
     c
 }
 
+/// A loopback port that nobody listens on, so a dial is refused even on a machine that
+/// runs its own SSH server on port 22.
+fn closed_port() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port().to_string()
+}
+
 fn seed_host(tmp: &TempDir, name: &str) {
     cmd(tmp)
         .args(["secrets", "init", "--json", "--allow-plaintext-secrets"])
@@ -31,6 +38,8 @@ fn seed_host(tmp: &TempDir, name: &str) {
             name,
             "--host",
             "127.0.0.1",
+            "--port",
+            &closed_port(),
             "--user",
             "u",
             "--password",
@@ -498,7 +507,7 @@ fn scp_multi_file_with_all_parses_and_attempts_transfer() {
     let b = tmp.path().join("b.bin");
     fs::write(&a, b"aa").unwrap();
     fs::write(&b, b"bb").unwrap();
-    // Connection refused expected (no sshd) — must emit scp-batch, not clap usage error.
+    // Connection refused expected (closed port) — must emit scp-batch, not clap usage error.
     cmd(&tmp)
         .args([
             "scp",
@@ -526,7 +535,7 @@ fn scp_multi_file_positionals_parsed() {
     let b = tmp.path().join("b.bin");
     fs::write(&a, b"aa").unwrap();
     fs::write(&b, b"bb").unwrap();
-    // Will fail on connect to 127.0.0.1 without sshd — but must not be clap usage error.
+    // Will fail on connect to a closed port — but must not be clap usage error.
     let assert = cmd(&tmp)
         .args([
             "--max-concurrency",

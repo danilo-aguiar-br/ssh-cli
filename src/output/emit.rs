@@ -4,6 +4,8 @@
 //! Quiet/JSON-error flags and LF writers for agent + human paths.
 
 use super::sanitize::escape_untrusted_keep_whitespace;
+use crate::constants::SUGGESTION_REMOTE_WORK_DONE;
+use crate::i18n::{t, Message};
 use crate::json_wire::{self, ErrorEnvelope, SuccessEnvelope};
 use std::fmt;
 use std::io::{self, Write};
@@ -358,21 +360,25 @@ pub fn print_error_fmt(args: fmt::Arguments<'_>) -> io::Result<()> {
     }
 }
 
-/// Prints a warning on stderr (agent-visible, never stdout).
+/// Prints a warning on stderr (agent-visible, never stdout), behind a localized prefix.
 pub fn print_warning(message: &str) {
-    // G-MAC-01: `format_args!` + `write_fmt` — no temporary `String`.
-    let _ = print_error_fmt(format_args!("warning: {message}"));
+    print_warning_fmt(format_args!("{message}"));
 }
 
 /// Warning with dynamic body via `format_args!` (G-MAC-01 residual close).
-///
-/// `fmt::Arguments` implements [`std::fmt::Display`], so the `"warning: "` prefix composes
-/// without a second allocation.
 pub fn print_warning_fmt(args: fmt::Arguments<'_>) {
-    let _ = print_error_fmt(format_args!("warning: {args}"));
+    let _ = print_error_fmt(format_args!("{}: {args}", t(Message::WarningPrefix)));
 }
 
+/// Agent hint that replaces the usual suggestion when the remote command may be alive.
+const REMOTE_MAY_STILL_RUN_SUGGESTION: &str =
+    "the remote command may still be running; check the server before repeating it";
+
 /// Emits a JSON error envelope on stderr (GAP-SSH-IO-003 / G-RETRY / G-ERR-08).
+///
+/// When the remote command may still be running, or part of the remote work may have run,
+/// `retryable` is forced to false and the suggestion says to check the server first: a
+/// blind retry could run it twice.
 ///
 /// # Errors
 /// Returns an I/O error when the envelope cannot be written to stderr.
@@ -390,22 +396,34 @@ pub fn print_error_envelope(
     // `clippy::too_many_arguments` enforces under `-D warnings`; an eighth would
     // need an allow, and `gaps_v062_component_budget` caps those at two crate-wide
     // and both are already spent. Reading process state at the emission seam also
-    // means the two call sites in `lib.rs` — which rebuild errors by downcast and
+    // means the call sites in `exit_report.rs` — which rebuild errors by downcast and
     // could not forward a field they never saw — need no change at all.
     let target = json_wire::resolved_target();
+    // Read here for the same reason as the target.
+    let may_still_run = json_wire::remote_may_still_run();
+    let work_done = json_wire::remote_work_done();
+    // A live process outranks work already done: it is the more urgent thing to check.
+    let suggestion = if may_still_run {
+        Some(REMOTE_MAY_STILL_RUN_SUGGESTION)
+    } else if work_done {
+        Some(SUGGESTION_REMOTE_WORK_DONE)
+    } else {
+        suggestion
+    };
     let env = ErrorEnvelope {
         exit_code,
         error_code: error_code.to_string(),
         message: message.to_string(),
         remote_exit_code,
         error_class,
-        retryable,
+        retryable: retryable && !may_still_run && !work_done,
         suggestion: suggestion.map(str::to_string),
         target_resolved: target.as_ref().map(|t| t.host.clone()),
         target_source: target.as_ref().map(|t| t.source),
         host_resolved: target.as_ref().map(|t| t.host.clone()),
         host_source: target.as_ref().map(|t| t.source),
         active_fallback: target.as_ref().map(|t| t.source.is_ambient()),
+        remote_process_may_be_running: may_still_run.then_some(true),
     };
     // Fallback if serialization ever fails (should not for this plain struct).
     match json_wire::print_json_line_stderr(&env) {

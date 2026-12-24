@@ -101,9 +101,8 @@ fn apply_key(
     let Some(path) = &request.key else {
         return Ok(());
     };
-    let path = path.to_string_lossy().into_owned();
-    crate::vps::validate_key_path_exists(&path)?;
     let key = KeyPath::try_new(path).map_err(invalid)?;
+    crate::vps::validate_key_path_exists(&key.to_string_lossy_owned())?;
     let new_key = record.key_path.as_ref() != Some(&key);
     mark_if_changed(updated, "key_path", new_key);
     record.key_path = Some(key);

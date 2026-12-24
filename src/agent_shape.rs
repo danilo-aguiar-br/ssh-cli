@@ -270,7 +270,13 @@ fn insert_path(target: &mut Map<String, Value>, path: &str, value: Value) {
     }
 }
 
+/// Keys holding base64, removed whole when too long: a cut base64 still decodes, to
+/// bytes the remote never sent.
+const BASE64_KEYS: &[&str] = &["stdout_base64", "stderr_base64"];
+
 /// Shortens every string longer than `max` characters, on char boundaries.
+///
+/// A value under [`BASE64_KEYS`] is removed with its key instead of being cut.
 pub(crate) fn truncate_strings(value: &mut Value, max: usize, changed: &mut bool) {
     match value {
         Value::String(s) => {
@@ -288,6 +294,12 @@ pub(crate) fn truncate_strings(value: &mut Value, max: usize, changed: &mut bool
             }
         }
         Value::Object(map) => {
+            map.retain(|key, v| {
+                let keep = !BASE64_KEYS.contains(&key.as_str())
+                    || v.as_str().is_none_or(|s| s.len() <= max);
+                *changed |= !keep;
+                keep
+            });
             for (_, v) in map.iter_mut() {
                 truncate_strings(v, max, changed);
             }
@@ -378,7 +390,7 @@ fn shape_items(items: &mut Vec<Value>, cfg: &ShapeConfig) -> ShapeReport {
 pub fn apply(root: &mut Value, cfg: &ShapeConfig) -> bool {
     match root {
         Value::Array(items) => {
-            let report = shape_items(items, cfg);
+            let mut report = shape_items(items, cfg);
             if cfg.count_only {
                 *root = Value::Object({
                     let mut m = Map::new();
@@ -387,7 +399,12 @@ pub fn apply(root: &mut Value, cfg: &ShapeConfig) -> bool {
                 });
                 return true;
             }
-            let byte_capped = cap_output_bytes(root, cfg);
+            // An empty array takes the two bytes of its brackets.
+            let byte_capped = cfg
+                .max_output_bytes
+                .is_some_and(|max| cap_items(items, "[]".len(), max));
+            // Counted again: the byte limit may have dropped items from the end.
+            report.output_count = items.len();
             // A bare array has nowhere to carry a report object without changing its
             // type and breaking every consumer that indexes it. stdout stays a pure
             // array and the accounting goes to stderr, where diagnostics belong.
@@ -426,24 +443,12 @@ fn apply_to_envelope(root: &mut Value, cfg: &ShapeConfig) -> bool {
         map.remove(&key);
         map.insert("count".to_string(), Value::from(output_count));
     } else if let Some(max_bytes) = cfg.max_output_bytes {
-        // Drop whole trailing elements rather than slicing the serialized text: a
-        // byte-sliced envelope would not parse as JSON at all.
-        loop {
-            let too_big = serde_json::to_string(&Value::Object(map.clone()))
-                .map(|s| s.len() > max_bytes)
-                .unwrap_or(false);
-            if !too_big {
-                break;
-            }
-            let Some(Value::Array(items)) = map.get_mut(&key) else {
-                break;
-            };
-            if items.pop().is_none() {
-                break;
-            }
-            byte_capped = true;
-            output_count = items.len();
-        }
+        let mut items = std::mem::take(items);
+        // The envelope with its array empty, which is what surrounds the items.
+        let around = serialized_len(&*map);
+        byte_capped = cap_items(&mut items, around, max_bytes);
+        output_count = items.len();
+        map.insert(key, Value::Array(items));
     }
 
     let mut out = Map::new();
@@ -463,27 +468,29 @@ fn apply_to_envelope(root: &mut Value, cfg: &ShapeConfig) -> bool {
     true
 }
 
-/// Drops trailing elements of a top-level array until it fits `max_output_bytes`.
-fn cap_output_bytes(root: &mut Value, cfg: &ShapeConfig) -> bool {
-    let Some(max_bytes) = cfg.max_output_bytes else {
-        return false;
-    };
-    let mut capped = false;
-    loop {
-        let too_big = serde_json::to_string(&*root)
-            .map(|s| s.len() > max_bytes)
-            .unwrap_or(false);
-        if !too_big {
-            return capped;
-        }
-        let Some(items) = root.as_array_mut() else {
-            return capped;
-        };
-        if items.pop().is_none() {
-            return capped;
-        }
-        capped = true;
-    }
+/// Drops trailing items until they fit in `max_bytes` with the `around` bytes of the text
+/// that holds them. Returns whether any was dropped.
+///
+/// Whole items go, because a payload cut by bytes would not parse as JSON. Each one is
+/// measured once: measuring the payload again for each drop takes minutes on a long list.
+fn cap_items(items: &mut Vec<Value>, around: usize, max_bytes: usize) -> bool {
+    let mut used = around;
+    let kept = items
+        .iter()
+        .enumerate()
+        .take_while(|(index, item)| {
+            let comma = usize::from(*index > 0);
+            used = used.saturating_add(serialized_len(item) + comma);
+            used <= max_bytes
+        })
+        .count();
+    let capped = kept < items.len();
+    items.truncate(kept);
+    capped
+}
+
+fn serialized_len(value: &impl serde::Serialize) -> usize {
+    serde_json::to_string(value).map_or(0, |text| text.len())
 }
 
 #[cfg(test)]

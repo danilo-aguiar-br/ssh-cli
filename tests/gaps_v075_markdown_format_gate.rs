@@ -114,7 +114,8 @@ fn every_formatting_rule_fires_on_its_fixture() {
 /// The live tree must scan clean, over a non-trivial number of documents.
 ///
 /// The count assertion is the part that catches a scope glob which silently matches
-/// nothing: zero files would make the scan vacuously green.
+/// nothing: zero files would make the scan vacuously green. The reference comes from the
+/// tree itself, so no document can leave the scope unnoticed.
 #[test]
 fn the_published_documents_scan_clean() {
     let (code, stdout, stderr) = run_scanner(&[]);
@@ -130,11 +131,34 @@ fn the_published_documents_scan_clean() {
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or_else(|| panic!("cannot read the document count from: {stdout}"));
-    assert!(
-        number >= 30,
-        "the scanner must cover the published surface (root, docs/ and skills/), found \
-         only {number} documents: a scope glob that matches nothing reports a clean tree"
+    let expected = published_markdown_count(&workspace_root());
+    assert_eq!(
+        number, expected,
+        "the scanner must cover the published surface (root, docs/ and skills/)"
     );
+}
+
+/// Markdown files of the root, `docs/` and `skills/`, without the unpublished audit record.
+fn published_markdown_count(root: &std::path::Path) -> usize {
+    fn count(dir: &std::path::Path, deep: bool) -> usize {
+        std::fs::read_dir(dir)
+            .expect("read a published folder")
+            .map(|entry| entry.expect("read a folder entry").path())
+            .filter(|path| {
+                !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            })
+            .map(|path| {
+                if path.is_dir() {
+                    return if deep { count(&path, true) } else { 0 };
+                }
+                let markdown = path.extension().is_some_and(|ext| ext == "md");
+                usize::from(markdown && !path.ends_with("gaps.md"))
+            })
+            .sum()
+    }
+    count(root, false) + count(&root.join("docs"), true) + count(&root.join("skills"), true)
 }
 
 /// The raw research corpora stay out of scope, and the exclusion stays declared.

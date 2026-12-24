@@ -56,8 +56,7 @@ pub async fn run_sudo_exec(
     for s in &opts.steps {
         validate_command_length(s.as_str(), vps.max_command_chars.wire())?;
     }
-    let cfg = build_connection_config(&vps, Some(&path), opts.replace_host_key);
-    let client: Box<dyn SshClientTrait> = <SshClient as SshClientTrait>::connect(cfg).await?;
+    let client = connect_vps(&vps, &path, opts.replace_host_key).await?;
     run_sudo_exec_with_client_steps(&vps, &cmd, &opts.steps, client, format, json, &target).await
 }
 
@@ -81,7 +80,7 @@ pub async fn run_sudo_exec_with_client(
 /// G-O3 parity: `sudo-exec` primary command plus `--step` commands on one session.
 ///
 /// Each step is packed on its own because `sudo -S` consumes the password from the
-/// channel stdin per command; reusing a single [`PackedCommand`] would leave the
+/// channel stdin per command; reusing a single packed command would leave the
 /// later steps without credentials.
 pub async fn run_sudo_exec_with_client_steps(
     vps: &VpsRecord,
@@ -98,11 +97,9 @@ pub async fn run_sudo_exec_with_client_steps(
     if vps.disable_sudo {
         return Err(SshCliError::SudoDisabled.into());
     }
-    let prepared = step_labels(command, steps)
-        .iter()
-        .map(|c| PreparedStep::packed(c, pack_sudo(c, vps.sudo_password.as_ref())))
-        .collect();
-    run_prepared_steps(vps, prepared, client, format, json, target).await
+    let labels = step_labels(command, steps);
+    let elevation = Elevation::Sudo(vps.sudo_password.clone());
+    run_steps(vps, labels, elevation, client, format, json, target).await
 }
 
 /// Runs a command via `su -` one-shot (consumes `su_password`).
@@ -162,13 +159,8 @@ pub async fn run_su_exec(
     for s in &opts.steps {
         validate_command_length(s.as_str(), vps.max_command_chars.wire())?;
     }
-    // G-O3 parity: every step gets its own `su - -c` pack so each one receives the
-    // password on stdin; previously `--step` was silently dropped on this path.
-    let prepared = step_labels(&cmd, &opts.steps)
-        .iter()
-        .map(|c| PreparedStep::packed(c, pack_su(c, &su_password)))
-        .collect();
-    let cfg = build_connection_config(&vps, Some(&path), opts.replace_host_key);
-    let client: Box<dyn SshClientTrait> = <SshClient as SshClientTrait>::connect(cfg).await?;
-    run_prepared_steps(&vps, prepared, client, format, json, &target).await
+    let labels = step_labels(&cmd, &opts.steps);
+    let elevation = Elevation::Su(su_password);
+    let client = connect_vps(&vps, &path, opts.replace_host_key).await?;
+    run_steps(&vps, labels, elevation, client, format, json, &target).await
 }

@@ -94,6 +94,9 @@ fn commit_hash_with_dirty() -> String {
 /// failed invocation all mean "no checkout here", which is a normal state for a
 /// source build from a published tarball rather than an error.
 fn git_head_hash() -> Option<String> {
+    if !is_checkout() {
+        return None;
+    }
     let output = git_command()
         .args(["rev-parse", "--short", "HEAD"])
         .output()
@@ -108,6 +111,15 @@ fn git_head_hash() -> Option<String> {
     Some(hash)
 }
 
+/// Whether the manifest folder itself is a checkout.
+///
+/// Git also looks in the parent folders, so a copy built inside another repository would
+/// answer with the hash of that one.
+fn is_checkout() -> bool {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .is_some_and(|dir| std::path::Path::new(&dir).join(".git").exists())
+}
+
 /// Appends `-dirty` when a git checkout has local changes (G-E2E-06).
 ///
 /// No-op when git is missing, not a checkout, or porcelain is empty. Never
@@ -116,13 +128,7 @@ fn with_dirty_suffix(mut hash: String) -> String {
     if hash.ends_with("-dirty") {
         return hash;
     }
-    // Only probe dirty when `.git` exists (crates.io tarball has no git).
-    let manifest = std::env::var_os("CARGO_MANIFEST_DIR");
-    let has_git = manifest
-        .as_ref()
-        .map(|d| std::path::Path::new(d).join(".git").exists())
-        .unwrap_or(false);
-    if !has_git {
+    if !is_checkout() {
         return hash;
     }
     let dirty = git_command()

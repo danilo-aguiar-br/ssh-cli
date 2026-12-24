@@ -6,7 +6,8 @@
 //!
 //! ACME **validation / client** problem types (RFC 8555) must **not** be
 //! retried by agents (`retryable: false`, exit 64). Transport / rate-limit /
-//! 5xx stay on [`SshCliError::Tls`] (exit 74, transient).
+//! 5xx stay on [`SshCliError::Tls`] (exit 74, transient). A TLS refusal is the
+//! exception there: exit 74, permanent.
 //!
 //! Workload: pure string/URN classification (CPU sequential; no I/O).
 
@@ -43,19 +44,26 @@ const TRANSIENT_ACME_LEAVES: &[&str] = &[
     "badnonce", // fetch fresh nonce and retry
 ];
 
-/// Maps an `instant-acme` error into product taxonomy.
+/// HTTP answers that ask the client to come back later, even though they are 4xx.
+const RETRY_LATER_STATUS: &[u16] = &[408, 429];
+
+/// Maps an `instant-acme` error into product taxonomy, by variant.
 ///
-/// * `Error::Api(Problem)` with permanent URN → [`SshCliError::InvalidArgument`]
-/// * rate limit / 5xx / network / timeout → [`SshCliError::Tls`]
-/// * Display fallback scans for permanent leaves (when variant is opaque)
+/// * `Error::Api(Problem)` → by ACME type, then by HTTP status
+/// * key, URL or feature the client itself cannot use → [`SshCliError::InvalidArgument`]
+/// * network, timeout or an unreadable answer → [`SshCliError::Tls`]
 #[must_use]
 pub fn map_acme_error(context: &str, err: instant_acme::Error) -> SshCliError {
+    use instant_acme::Error;
+    let message = format!("{context}: {err}");
     match err {
-        instant_acme::Error::Api(problem) => map_acme_problem(context, &problem),
-        instant_acme::Error::Timeout(_) => {
-            SshCliError::tls_msg(format!("{context}: timeout: {err}"))
-        }
-        other => classify_display(context, &other.to_string()),
+        Error::Api(problem) => map_acme_problem(context, &problem),
+        Error::Crypto
+        | Error::KeyRejected
+        | Error::InvalidUri(_)
+        | Error::Unsupported(_)
+        | Error::Http(_) => SshCliError::InvalidArgument(message),
+        other => SshCliError::tls_failure(message, other),
     }
 }
 
@@ -65,7 +73,7 @@ fn map_acme_problem(context: &str, problem: &instant_acme::Problem) -> SshCliErr
     let detail = problem.detail.as_deref().unwrap_or("").to_ascii_lowercase();
     let status = problem.status.unwrap_or(0);
 
-    if is_transient_leaf(leaf) {
+    if is_transient_leaf(leaf) || RETRY_LATER_STATUS.contains(&status) {
         return SshCliError::tls_msg(format!("{context}: ACME {leaf}: {problem}"));
     }
     if is_permanent_leaf(leaf)

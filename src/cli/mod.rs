@@ -67,10 +67,10 @@ pub(crate) fn parse_cli_char_limit(s: &str) -> Result<usize, String> {
 #[derive(Debug, Clone, Default, clap::Args)]
 #[command(next_help_heading = "Authentication")]
 pub struct SshAuthArgs {
-    /// SSH password override.
+    /// SSH password for every host of this call, over the stored one.
     #[arg(long, conflicts_with = "password_stdin")]
     pub password: Option<String>,
-    /// Reads the SSH password from stdin.
+    /// Reads the SSH password from stdin, for every host of this call.
     #[arg(long, action = ArgAction::SetTrue)]
     pub password_stdin: bool,
     /// Private key path override.
@@ -90,11 +90,32 @@ pub struct SshAuthArgs {
     pub agent_socket: Option<PathBuf>,
 }
 impl SshAuthArgs {
-    /// Domain boundary: `PathBuf` → owned path string for VPS/SSH layers.
-    #[must_use]
-    pub fn key_path_string(&self) -> Option<String> {
-        self.key.as_ref().map(|p| p.to_string_lossy().into_owned())
+    /// Domain boundary: `--key` as text for the VPS/SSH layers.
+    ///
+    /// # Errors
+    /// Refuses a path that is not UTF-8, because the text would name another file.
+    pub fn key_path_string(&self) -> crate::errors::SshCliResult<Option<String>> {
+        path_text(self.key.as_deref(), "key_path")
     }
+
+    /// Domain boundary: `--agent-socket` as text, under the rule of
+    /// [`Self::key_path_string`].
+    ///
+    /// # Errors
+    /// Refuses a path that is not UTF-8.
+    pub fn agent_socket_string(&self) -> crate::errors::SshCliResult<Option<String>> {
+        path_text(self.agent_socket.as_deref(), "agent_socket")
+    }
+}
+
+fn path_text(
+    path: Option<&std::path::Path>,
+    field: &'static str,
+) -> crate::errors::SshCliResult<Option<String>> {
+    let text = path
+        .map(|p| crate::domain::utf8_path(p, field))
+        .transpose()?;
+    Ok(text.map(str::to_owned))
 }
 
 /// Global ssh-cli arguments.
@@ -267,8 +288,9 @@ pub struct CliArgs {
     #[arg(long, global = true, action = ArgAction::SetTrue)]
     pub use_keyring: bool,
 
-    /// Global default timeout in milliseconds for SSH ops (exec/scp/health-check).
-    /// Local `--timeout` on a subcommand wins. Tunnel still requires `--timeout-ms`.
+    /// Global default timeout in milliseconds for SSH ops (exec/scp/health-check) and for
+    /// ACME (120000 when absent). Local `--timeout` on a subcommand wins. Tunnel still
+    /// requires `--timeout-ms`.
     #[arg(long, global = true, value_name = "MS")]
     pub timeout: Option<u64>,
 
@@ -287,8 +309,8 @@ pub struct CliArgs {
     /// Stop admitting new multi-host units after the first failure (G-O1).
     ///
     /// Default: continue all hosts (agent-friendly partial success). In-flight
-    /// units still finish; never-started hosts are omitted from batch results
-    /// unless callers pad skipped rows.
+    /// units still finish; a never-started host stays in the batch results with
+    /// `error_code` `not_attempted` and `retryable: true`.
     #[arg(long, global = true, action = ArgAction::SetTrue)]
     pub fail_fast: bool,
 
@@ -420,48 +442,82 @@ pub(crate) fn read_stdin_if(
     }
 }
 
+/// Reads the SSH password and the key passphrase of one invocation, in this order.
+///
+/// # Errors
+/// Refuses both from stdin, and propagates a failed read.
+pub(crate) fn read_auth_secrets(
+    auth: &SshAuthArgs,
+) -> Result<(Option<secrecy::SecretString>, Option<secrecy::SecretString>)> {
+    crate::vps::ensure_single_stdin_secret(&[auth.password_stdin, auth.key_passphrase_stdin])?;
+    Ok((
+        read_stdin_if(auth.password_stdin, auth.password.clone())?,
+        read_stdin_if(auth.key_passphrase_stdin, auth.key_passphrase.clone())?,
+    ))
+}
+
 pub use process_flags::{is_no_input, lock_wait_ms, set_lock_wait_ms, set_no_input};
 
 pub use dry_run::{
     dry_run_stop, guard_dry_run_supported, is_dry_run, set_dry_run, supports_dry_run,
 };
 
-/// Warns only when a secret value is present on argv (not stdin flags).
+/// Refuses an empty secret on argv (not stdin flags) and warns about any other.
+///
+/// An empty one is usually a variable that was never set, and `vps edit` would store it
+/// over the real secret.
+///
+/// # Errors
+/// [`crate::errors::SshCliError::InvalidArgument`] for an empty secret.
+pub(crate) fn check_argv_secrets(args: &CliArgs) -> Result<(), crate::errors::SshCliError> {
+    let secrets = argv_secrets(&args.command);
+    if secrets.iter().any(|secret| secret.is_empty()) {
+        return Err(crate::errors::SshCliError::InvalidArgument(
+            "a secret given on the command line is empty; leave the option out, or use \
+             `vps edit` with --clear-sudo-password, --clear-su-password or --no-key to \
+             remove a stored one"
+                .to_owned(),
+        ));
+    }
+    if !secrets.is_empty() {
+        crate::output::print_warning(&crate::i18n::t(crate::i18n::Message::PasswordOnArgvWarning));
+    }
+    Ok(())
+}
+
+/// Every secret whose value is on argv.
 ///
 /// G-AUD-08: inspect concrete `Option` fields — never `Debug` string heuristics
 /// (`password: None` + any `Some(` elsewhere was a false positive).
-pub(crate) fn warn_if_password_argv(args: &CliArgs) {
-    let has = match &args.command {
+fn argv_secrets(command: &Command) -> Vec<&str> {
+    let (auth, elevation) = match command {
         Command::Exec { auth, .. }
         | Command::HealthCheck { auth, .. }
-        | Command::Tunnel { auth, .. } => auth.password.is_some() || auth.key_passphrase.is_some(),
+        | Command::Tunnel { auth, .. }
+        | Command::Scp {
+            action: ScpAction::Upload { auth, .. } | ScpAction::Download { auth, .. },
+        } => (auth, &None),
         Command::SudoExec {
             auth,
             sudo_password,
             ..
-        } => auth.password.is_some() || auth.key_passphrase.is_some() || sudo_password.is_some(),
+        } => (auth, sudo_password),
         Command::SuExec {
             auth, su_password, ..
-        } => auth.password.is_some() || auth.key_passphrase.is_some() || su_password.is_some(),
-        Command::Scp { action } => match action {
-            ScpAction::Upload { auth, .. } | ScpAction::Download { auth, .. } => {
-                auth.password.is_some() || auth.key_passphrase.is_some()
-            }
-        },
-        Command::Sftp { action } => sftp_auth_has_argv_secret(action),
-        Command::Vps { action } => vps_action_has_argv_secret(action),
-        _ => false,
+        } => (auth, su_password),
+        Command::Sftp { action } => (sftp_auth(action), &None),
+        Command::Vps { action } => return vps_argv_secrets(action),
+        _ => return Vec::new(),
     };
-
-    if has {
-        crate::output::print_warning(
-            "a password-like value was passed on the command line (visible in process lists); prefer --*-stdin",
-        );
-    }
+    present([&auth.password, &auth.key_passphrase, elevation])
 }
 
-fn sftp_auth_has_argv_secret(action: &SftpAction) -> bool {
-    let auth = match action {
+fn present<const N: usize>(secrets: [&Option<String>; N]) -> Vec<&str> {
+    secrets.into_iter().flatten().map(String::as_str).collect()
+}
+
+fn sftp_auth(action: &SftpAction) -> &SshAuthArgs {
+    match action {
         SftpAction::Upload { auth, .. }
         | SftpAction::Download { auth, .. }
         | SftpAction::Ls { auth, .. }
@@ -470,11 +526,10 @@ fn sftp_auth_has_argv_secret(action: &SftpAction) -> bool {
         | SftpAction::Rm { auth, .. }
         | SftpAction::Rename { auth, .. }
         | SftpAction::Stat { auth, .. } => auth,
-    };
-    auth.password.is_some() || auth.key_passphrase.is_some()
+    }
 }
 
-fn vps_action_has_argv_secret(action: &VpsAction) -> bool {
+fn vps_argv_secrets(action: &VpsAction) -> Vec<&str> {
     match action {
         VpsAction::Add {
             password,
@@ -489,13 +544,8 @@ fn vps_action_has_argv_secret(action: &VpsAction) -> bool {
             sudo_password,
             su_password,
             ..
-        } => {
-            password.is_some()
-                || key_passphrase.is_some()
-                || sudo_password.is_some()
-                || su_password.is_some()
-        }
-        _ => false,
+        } => present([password, key_passphrase, sudo_password, su_password]),
+        _ => Vec::new(),
     }
 }
 

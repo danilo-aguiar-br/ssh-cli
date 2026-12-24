@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // G-SECDEV-05: pure module — no `unsafe` permitted (crate root allows only OS FFI / test env).
 #![forbid(unsafe_code)]
-//! Real SSH client over `russh` 0.65.1.
+//! Real SSH client over `russh`.
 //!
 //! One-shot connection: TCP + handshake + auth (password and/or key) + exec with
-//! timeout, output truncation, and best-effort remote abort.
+//! timeout and output truncation. The command text reaches the server exactly as
+//! given. A timeout or a stop signal aborts it over the same connection, and the
+//! client reports when the server did not confirm that it ended.
 //! Host keys: TOFU in the XDG `known_hosts` (see [`super::known_hosts`]).
 //!
 //! # Workload classification (resource economy)
@@ -24,24 +26,33 @@
 use crate::errors::SshCliError;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use super::packing::{Elevation, PackedCommand};
+
 // G-COMP-R: ConnectionConfig lives in `connection` (SRP).
 pub use super::connection::ConnectionConfig;
 
 /// Output of a remote SSH command execution.
 #[derive(Debug, Clone)]
 pub struct ExecutionOutput {
-    /// Stdout capturado (possivelmente truncated a `max_chars` codepoints).
+    /// Captured stdout, truncated to `max_chars` codepoints when longer.
     pub stdout: String,
-    /// Stderr capturado (possivelmente truncated a `max_chars` codepoints).
+    /// Captured stderr, truncated to `max_chars` codepoints when longer.
     pub stderr: String,
-    /// Exit code. `None` when the command was terminated by signal or timeout.
+    /// Remote exit code; 128 plus the signal number when a signal ended the command.
+    /// `None` when the server closed the channel without reporting either, and in
+    /// the partial output of a command that did not finish.
     pub exit_code: Option<i32>,
-    /// `true` se `stdout` foi truncated em `max_chars`.
+    /// `true` when `stdout` was truncated.
     pub truncated_stdout: bool,
-    /// `true` se `stderr` foi truncated em `max_chars`.
+    /// `true` when `stderr` was truncated.
     pub truncated_stderr: bool,
     /// Total execution duration in milliseconds.
     pub duration_ms: u64,
+    /// Exact bytes behind `stdout`, present only when some of them were not
+    /// valid UTF-8 and the text therefore lost information.
+    pub stdout_raw: Option<Vec<u8>>,
+    /// Exact bytes behind `stderr`, under the same rule as `stdout_raw`.
+    pub stderr_raw: Option<Vec<u8>>,
 }
 
 /// Result of an SCP file transfer operation.
@@ -72,6 +83,10 @@ pub struct TransferResult {
     /// The fsync was best-effort by design and invisible by accident; an agent had no
     /// way to know whether the success it received was durable.
     pub durable: bool,
+    /// Entries of a recursive copy that were left out: links, FIFOs and devices.
+    ///
+    /// Always 0 for a single file.
+    pub skipped: u64,
 }
 
 impl Default for TransferResult {
@@ -86,6 +101,7 @@ impl Default for TransferResult {
             duration_ms: 0,
             mtime_preserved: true,
             durable: true,
+            skipped: 0,
         }
     }
 }
@@ -160,9 +176,9 @@ pub trait SshClientTrait: Send + Sync + 'static {
     where
         Self: Sized;
 
-    /// Runs a remote shell command and returns the captured output.
+    /// Runs a remote command, sent exactly as given, and returns the captured output.
     ///
-    /// `stdin_data`, if present, is written to the channel after `exec` and before the loop
+    /// `stdin_data`, if present, is written to the channel after `exec` and before the
     /// read loop (GAP-SSH-SEC-001: sudo/su password stays off the remote argv).
     async fn run_command(
         &mut self,
@@ -171,8 +187,32 @@ pub trait SshClientTrait: Send + Sync + 'static {
         stdin_data: Option<Vec<u8>>,
     ) -> Result<ExecutionOutput, SshCliError>;
 
+    /// Runs a packed command, whose password waits for its mark.
+    ///
+    /// Defaulted for mock and stub clients, which have no server that could print it.
+    async fn run_packed(
+        &mut self,
+        mut packed: PackedCommand,
+        max_chars: usize,
+    ) -> Result<ExecutionOutput, SshCliError> {
+        let stdin = packed.take_stdin();
+        self.run_command(&packed.command, max_chars, stdin).await
+    }
+
     /// Uploads a local file to the remote server via SCP.
     async fn upload(&self, local: &Path, remote: &Path) -> Result<TransferResult, SshCliError>;
+
+    /// Uploads a local file via SCP into a remote folder, under its own name.
+    ///
+    /// Defaulted for mock and stub clients, which have no server that could tell a folder
+    /// from a file.
+    async fn upload_into(
+        &self,
+        local: &Path,
+        remote_dir: &Path,
+    ) -> Result<TransferResult, SshCliError> {
+        self.upload(local, remote_dir).await
+    }
 
     /// Downloads a remote file to the local filesystem via SCP.
     async fn download(&self, remote: &Path, local: &Path) -> Result<TransferResult, SshCliError>;
@@ -227,6 +267,39 @@ pub trait SshClientTrait: Send + Sync + 'static {
     ///
     /// `None` means no further channels can arrive, which ends the accept loop.
     async fn accept_forwarded_channel(&self) -> Option<Box<dyn TunnelChannel>> {
+        None
+    }
+
+    /// Whether the server identified itself as OpenSSH for Windows.
+    fn is_windows_server(&self) -> bool {
+        false
+    }
+
+    /// Whether the last command failed without proof that it ended on the server.
+    fn remote_may_still_run(&self) -> bool {
+        false
+    }
+
+    /// Whether the last command failed after the server got it and did not refuse it.
+    ///
+    /// Its effects may be in place, so the caller must not offer to repeat it.
+    fn command_started(&self) -> bool {
+        false
+    }
+
+    /// Whether the connection to the server is gone.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    /// Tells the client how the next commands get their privileges, so that it can
+    /// end them with the same ones. Call it before the first command.
+    fn set_abort_elevation(&mut self, _elevation: Elevation) {}
+
+    /// Takes what the last command printed before it failed.
+    ///
+    /// `None` when it succeeded, printed nothing, or was already asked for.
+    fn take_partial_output(&mut self) -> Option<ExecutionOutput> {
         None
     }
 

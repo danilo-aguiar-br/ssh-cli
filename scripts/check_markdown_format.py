@@ -21,6 +21,8 @@ The published surface only: root `*.md`, `docs/**/*.md` and `skills/**/*.md`.
 this project authors. Holding them to the house style would require rewriting source
 material, which is why they are out of scope — declared here rather than silently
 skipped, because an omission nobody wrote down is indistinguishable from an oversight.
+The root `gaps.md` is out for the same reason: it is the audit record of the maintainer,
+kept out of Git and of the package, so it is never published.
 
 The rules
 ---------
@@ -79,8 +81,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _gatekit as gk  # noqa: E402
 
-# Directories whose Markdown is imported source material, not authored prose.
-OUT_OF_SCOPE = ("docs_rules", "docs-prd")
+# Imported source material, and the local audit record that is never published.
+OUT_OF_SCOPE = ("docs_rules", "docs-prd", "gaps.md")
 
 INLINE_CODE = re.compile(r"`[^`]*`")
 BOLD = re.compile(r"\*\*")

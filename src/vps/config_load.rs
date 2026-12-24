@@ -21,19 +21,15 @@ use crate::output::sanitize::escape_untrusted;
 
 /// Loads the configuration file (returns empty if missing).
 ///
+/// Only a missing file is empty. A broken link or a folder that cannot be read is an
+/// error: taken as empty, the next save would replace a registry nobody saw.
+///
 /// # Errors
 /// I/O or parse failure, an invalid record ([`SshCliError::InvalidArgument`]), or two
 /// tables whose record names are the same host ([`SshCliError::Config`], exit 65).
 pub fn load(path: &Path) -> SshCliResult<ConfigFile> {
-    if !path.exists() {
-        return Ok(ConfigFile {
-            schema_version: model::CURRENT_SCHEMA_VERSION,
-            hosts: BTreeMap::new(),
-        });
-    }
-    let content = crate::paths::read_text_capped(path, crate::paths::MAX_CONFIG_TOML_BYTES)?;
-    // G-SERDE-02/08: parse → path-aware serde → structure validate (no auth required).
-    let mut file: ConfigFile = crate::validation::from_toml_str(&content)?;
+    let (mut file, origin) = crate::secrets::open_sealed(|| read(path))?;
+    crate::secrets::remember_opened(path, origin);
     // Sequential: in-memory schema normalize per record (CPU µs; no SSH).
     for (name, reg) in file.hosts.iter_mut() {
         reg.normalize_schema();
@@ -49,6 +45,37 @@ pub fn load(path: &Path) -> SshCliResult<ConfigFile> {
         file.schema_version = model::CURRENT_SCHEMA_VERSION;
     }
     Ok(file)
+}
+
+/// Reads and parses the file once, with the key of the running scope.
+pub(super) fn read(path: &Path) -> SshCliResult<ConfigFile> {
+    if !registry_exists(path)? {
+        return Ok(ConfigFile {
+            schema_version: model::CURRENT_SCHEMA_VERSION,
+            hosts: BTreeMap::new(),
+        });
+    }
+    let content = crate::paths::read_text_capped(path, crate::paths::MAX_CONFIG_TOML_BYTES)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| unreadable(path, e))?;
+    // G-SERDE-02/08: parse → path-aware serde → structure validate (no auth required).
+    crate::validation::from_toml_str(&content)
+}
+
+/// Whether something is stored at `path`, a broken link included.
+///
+/// # Errors
+/// [`SshCliError::Io`] when that cannot be told, for example in a folder without permission.
+pub(super) fn registry_exists(path: &Path) -> SshCliResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(unreadable(path, e)),
+    }
+}
+
+fn unreadable(path: &Path, cause: std::io::Error) -> SshCliError {
+    SshCliError::Io(cause).at_path("cannot read the registry", path)
 }
 
 /// Re-keys `hosts` by `VpsRecord::name`.

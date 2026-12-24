@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danilo-aguiar-br/ssh-cli/docs/schemas/error-envelope.schema.json",
   "title": "Error semantics for agents",
-  "description": "Emitted on stderr when JSON errors mode is active (--json, global --output-format json, or effective JSON on scp/tunnel). Not a success payload. Only execution errors carry it: usage errors (the argument parser's exit 2 and a malformed `--filter`'s exit 64) print plain text on stderr and never match this schema. Agents MUST use retryable/error_class before re-invoking (Rules Rust retry/backoff).",
+  "description": "Emitted on stderr when JSON errors mode is active (--json, global --output-format json, or effective JSON on scp/tunnel). Not a success payload. Log lines may come before it on stderr, so parse the last line that is a JSON object, not the whole stream. Only execution errors carry it: usage errors (the argument parser's exit 2 and a malformed `--filter`'s exit 64) print plain text on stderr and never match this schema. Agents MUST use retryable/error_class before re-invoking (Rules Rust retry/backoff).",
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -20,7 +20,7 @@
     },
     "error_code": {
       "type": "string",
-      "description": "Stable machine-oriented discriminator (`partial_failure`, `unavailable`, `software`, `io`, `authentication_failed`, …). Branch on this, never on `message`. Present on every failure envelope; it was emitted long before it was contracted here."
+      "description": "Stable machine-oriented discriminator. Values: `authentication_failed`, `cancelled`, `channel_failed`, `command_failed`, `command_too_long`, `config`, `connection_failed`, `crypto`, `domain_validation`, `exit_status_missing`, `file_not_found`, `host_key_changed`, `invalid_argument`, `io`, `json`, `no_active_vps`, `partial_failure`, `remote_refused`, `software`, `ssh_authentication`, `ssh_connection`, `ssh_timeout`, `su_password_missing`, `sudo_disabled`, `timeout`, `tls`, `toml_read`, `toml_write`, `unavailable`, `unexpected`, `vps_duplicate`, `vps_not_found`, `xdg_directory`. A later version may add values. Branch on this, never on `message`. Present on every failure envelope; it was emitted long before it was contracted here. `remote_refused` means the server answered and refused the operation, or ended sudo-exec or su-exec without the marker. `exit_status_missing` means the remote command ended without telling its exit code, so it may have worked. `cancelled` means SIGINT, SIGTERM or, on Linux, SIGHUP stopped the operation; after a signal there is an envelope only when the remote end was not confirmed, or when a single-host upload was cut after the server opened its file."
     },
     "error_class": {
       "type": "string",
@@ -29,7 +29,7 @@
     },
     "retryable": {
       "type": "boolean",
-      "description": "True only when the same argv may succeed after backoff (exit 74 transport/timeout, or exit 69 for a transiently unavailable service such as a locked keyring). Never true for auth (77), usage (64), remote command (1) or a partial fan-out"
+      "description": "True only when the same argv may succeed after backoff (exit 74 transport/timeout, or exit 69 for a transiently unavailable service such as a locked keyring). Exit 74 alone does not mean retryable: a full disk, a denied permission, `remote_refused` and `exit_status_missing` exit 74 with false. Never true for auth (77), usage (64), remote command (1) or a partial fan-out, when remote_process_may_be_running is present, when a remote command started, whether it ended or was cut, such as an earlier `--step`, or when an `sftp rm`, `rmdir`, `mkdir` or `rename` was sent and its answer never came; the suggestion then says to check its effect first"
     },
     "suggestion": {
       "type": "string",
@@ -37,12 +37,12 @@
     },
     "target_resolved": {
       "type": "string",
-      "description": "Canonical name for the host this process had resolved when the failure occurred (Explicit Target Designation). Bind new consumers to this field. Present on the single-host exec family, on every scp/sftp transfer (including sftp filesystem verbs) and on a `vps edit` / `vps rename` failure raised after the registry lookup. Absent — not empty — when the failure happened before a target was chosen, and never published by `health-check`, `tunnel` or `vps remove`."
+      "description": "Canonical name for the host this process had resolved when the failure occurred (Explicit Target Designation). Bind new consumers to this field. Present on the single-host exec family, on single-host `health-check`, on `tunnel`, on a single-host scp transfer of one file, on every single-host sftp command, on the probe of `vps add --check` and on a `vps edit` / `vps rename` failure raised after the registry lookup. Absent — not empty — when the failure happened before a target was chosen, on a fleet (--all, --hosts, --tags), on scp with several files, and on `vps remove`."
     },
     "target_source": {
       "type": "string",
       "enum": ["argv", "active_marker", "selector"],
-      "description": "Canonical name for how target_resolved was obtained. `argv` means the caller typed it in this invocation; `active_marker` means it was inherited from the file `connect` wrote, under the explicit --use-active opt-in; `selector` means it came from --all/--hosts/--tags. Transfers never reach the marker, so they report `argv` or `selector` only. Absent — not empty — whenever target_resolved is absent."
+      "description": "Canonical name for how target_resolved was obtained. `argv` means the caller typed it in this invocation; `active_marker` means it was inherited from the file `connect` wrote, under the explicit --use-active opt-in, and only the exec family and `health-check` can report it; `selector` never appears here, because a fleet run does not publish a target. Transfers always report `argv`. Absent — not empty — whenever target_resolved is absent."
     },
     "host_resolved": {
       "type": "string",
@@ -51,11 +51,16 @@
     "host_source": {
       "type": "string",
       "enum": ["argv", "active_marker", "selector"],
-      "description": "Compatibility alias of target_source (0.5.5 spelling). How host_resolved was obtained. `argv` means the caller typed it in this invocation; `active_marker` means it was inherited from the file `connect` wrote, under the explicit --use-active opt-in; `selector` means it came from --all/--hosts/--tags. Comparing this between two runs is what turns a misdirected execution from an investigation into a string comparison. Absent — not empty — whenever host_resolved is absent."
+      "description": "Compatibility alias of target_source (0.5.5 spelling), always with the same value. How host_resolved was obtained. `argv` means the caller typed it in this invocation; `active_marker` means it was inherited from the file `connect` wrote, under the explicit --use-active opt-in; `selector` never appears here. Comparing this between two runs is what turns a misdirected execution from an investigation into a string comparison. Absent — not empty — whenever host_resolved is absent."
     },
     "active_fallback": {
       "type": "boolean",
       "description": "True when target_resolved came from the active marker rather than argv, under the explicit --use-active opt-in. Redundant with target_source on purpose: a shell pipeline can branch on a boolean without knowing how the enum is spelled. Absent — not empty — whenever target_resolved is absent."
+    },
+    "remote_process_may_be_running": {
+      "type": "boolean",
+      "const": true,
+      "description": "Present, and true, only when a single-host remote command was aborted, or its session was lost, and its end was never confirmed. retryable is then always false, even when error_class is `transient`, and suggestion says to check the server before repeating: a blind retry could run the command twice. After Ctrl+C or SIGTERM it comes in an envelope with error_code `cancelled` and exit_code 129, 130 or 143. The fleet path reports it per host in its batch entries instead."
     }
   },
   "required": [

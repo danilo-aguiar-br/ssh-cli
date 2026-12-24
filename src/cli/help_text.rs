@@ -55,11 +55,12 @@ Exit status:\n  \
 66   VPS or input file not found\n  \
 69   required service unavailable (locked OS keyring, expired config lock wait)\n  \
 70   internal software failure\n  \
-73   cannot create the config or output file\n  \
+73   no home folder for the config, pass --config-dir\n  \
 74   I/O error, SSH connection failure or timeout\n  \
 77   authentication rejected, host key changed or sudo policy\n  \
+129  terminal closed (SIGHUP)\n  \
 130  interrupted by SIGINT\n  \
-141  broken pipe on stdout or stderr\n  \
+141  broken pipe on stdout\n  \
 143  terminated by SIGTERM";
 
 /// Copyable example shown by `ssh-cli vps add --help`.
@@ -139,7 +140,7 @@ pub(super) const SU_EXEC_EXAMPLES: &str = "Examples:\n  ssh-cli su-exec prod 'id
 
 /// Copyable example shown by `ssh-cli scp download --help`.
 pub(super) const SCP_DOWNLOAD_EXAMPLES: &str =
-    "Examples:\n  ssh-cli scp download prod /var/log/app.log ./logs/ --json";
+    "Examples:\n  ssh-cli scp download prod /var/log/app.log ./app.log --json";
 
 /// Copyable example shown by `ssh-cli sftp upload --help`.
 pub(super) const SFTP_UPLOAD_EXAMPLES: &str =

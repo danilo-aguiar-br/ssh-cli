@@ -12,6 +12,314 @@
 - Nada ainda
 
 
+## [0.5.7] - 2026-12-23
+
+### Segurança
+- Um arquivo baixado de um servidor Windows podia chegar com escrita liberada para todos os usuários locais, porque o `scp` e o `sftp` aplicavam na cópia local a permissão que o servidor informava
+- A permissão informada por um servidor Windows agora é ignorada: um arquivo de destino que já existe mantém a permissão dele, e um arquivo novo recebe o padrão do sistema local
+- O `sftp` agora aplica a permissão no arquivo parcial antes de o nome final aparecer, então o nome final nunca existe com a permissão errada
+- O PowerShell não consegue mais interpretar como código um caminho remoto do `scp`: em servidor Windows o caminho vai entre aspas duplas, e um caminho com aspas duplas retas ou curvas, `%`, `$`, crase, `*`, `?`, `[` ou caractere de controle é recusado com exit 64 antes de qualquer comando ser enviado
+- A recusa sugere o `sftp`, que envia o caminho como dado e nunca passa por um shell
+- O `scp` em lote agora confere todo nome de arquivo local que vem de um caminho remoto e o mantém dentro da pasta escolhida, as mesmas duas conferências que o `sftp` já fazia
+- `sudo-exec` e `su-exec` em servidor Windows são recusados com exit 64 antes de o canal do comando abrir, quando antes a senha era enviada a um servidor que não tem `sudo` nem `su`
+- Quando o `sudo` ou o `su` não pedia a senha, o comando podia ler essa senha na própria entrada, e agora o comando começa com a entrada vazia nos dois casos
+- O `sudo-exec` e o `su-exec` enviavam a senha logo depois do comando, então um comando forçado que ignora o pedido podia recebê-la, e agora a senha só vai depois de uma marca que o servidor imprime antes do `sudo` ou do `su`
+- Quando um comando forçado rodava o pedido dentro de um terminal, o terminal repetia a senha, que podia aparecer no `stdout` do JSON, e agora ela não é enviada ali
+- Um erro de TOML ou JSON no cadastro ou em um arquivo de importação não imprime mais a linha do arquivo, que podia ter uma senha: a mensagem mostra só a linha, a coluna, o campo e o motivo
+- O mesmo vale para o arquivo da conta ACME guardada, que tem a chave da conta: um erro ali mostra só a linha e a coluna
+- Uma linha do `known_hosts` sem impressão digital era ignorada, então o servidor voltava a ser aceito como novo, e agora esse host sai com 77 até o `--replace-host-key` consertar a linha, enquanto os outros hosts continuam funcionando
+- Configuração de TLS inválida no registro de um host não cai mais para SSH sem TLS: a conexão é recusada com exit 64
+- Um arquivo criado por uma transferência não aparece mais, nem por um instante, com permissão mais aberta que a da origem, exceto um arquivo novo vindo de servidor Windows, que recebe o padrão do sistema local, e um download feito no Windows, que não tem chmod
+- Uma pasta que o `sftp --recursive` cria não dá mais ao grupo ou a outros uma permissão que a pasta de origem não tem, quando antes uma pasta 0700 chegava como 0755
+- No servidor essa pasta é fechada logo depois de criada, antes de qualquer arquivo entrar, e uma pasta que já existe mantém a permissão dela
+- O `secrets status` e o `vps doctor` diziam `encrypted` com uma senha guardada ainda em claro, e agora dizem `plaintext` até o `secrets reencrypt` cifrá-la
+- Em um perfil sem chave e sem segredo guardado, o `secrets status` e o `vps doctor` agora dizem `encrypted`, porque o primeiro segredo cria uma chave e é cifrado, quando antes diziam `plaintext`, e com `--allow-plaintext-secrets` continuam dizendo `plaintext`
+- Um túnel reverso pedido em loopback agora recusa uma conexão que vem de fora daquela máquina, mesmo quando o `GatewayPorts yes` faz o servidor escutar na rede
+- Um nome de host com `../` em um `config.toml` editado à mão podia fazer um download de frota por `sftp` gravar fora da pasta escolhida, e agora `/`, `\` e `%` nesse nome viram `%2F`, `%5C` e `%25`, e um nome só de pontos recebe `%2E` no lugar do primeiro ponto, então dois hosts nunca caem na mesma pasta
+- O `russh` 0.65.1 agora é 0.67.1, o que fecha a GHSA-ppq4-8rhp-9xrq, a GHSA-7qgr-cjxw-6vjf, a GHSA-m769-ww2m-fh88 (canais que o cliente não pediu) e a GHSA-2g9f-8rqf-xc75 (a chave do servidor não era conferida de novo quando a sessão renovava as chaves)
+- O suporte a RSA vem da `rsa` 0.10.0, a primeira versão com a correção da RUSTSEC-2023-0071, e assinatura RSA com SHA-1 nunca é oferecida nem aceita
+- `curve25519-dalek` 5.0.0 agora é 5.1.0, o que fecha a RUSTSEC-2026-0620: o backend AVX-512 podia calcular um resultado errado, só em x86_64 e só em um build compilado com esse backend
+- `url` 2.5.8 agora é 2.5.9, o que fecha a RUSTSEC-2026-0592, um estouro de pilha em `Url::origin()`, função que o código desta CLI não chama
+- O manifesto agora pede `url` 2.5.9 em vez de 2.5, então o lock não consegue voltar para a versão vulnerável, e o `form_urlencoded` 1.2.2 virou 1.2.3 junto com ele
+- `serde_json` 1.0.150 agora é 1.0.157, o que fecha as RUSTSEC-2026-0649, RUSTSEC-2026-0650 e RUSTSEC-2026-0659, e o manifesto agora pede 1.0.157 em vez de 1
+- `p521` 0.14.0 agora é 0.14.1 e `ecdsa` 0.17.0 agora é 0.17.1, o que fecha a RUSTSEC-2026-0662, um vazamento da chave privada quando quem assina recebe um prehash longo
+- Esta CLI assina com SHA-512, caminho que o aviso declara não afetado, então nenhuma chave P-521 precisa ser trocada por causa do uso aqui
+- O `chrono`, declarado sem manutenção e sem versão corrigida (RUSTSEC-2026-0543), não é mais compilado em nenhum sistema suportado (Linux, macOS e Windows): as datas desta CLI agora usam o `time`, que já era dependência de outras crates, e a `russh-sftp` 2.3 virou 4.0.0, que não usa o `chrono`
+- O `chrono` saiu também do `Cargo.lock`, porque a `russh-util` 0.66.0, da `russh` 0.67.1, não o declara, então uma ferramenta que lê apenas o lock não lista mais esse aviso
+
+### Adicionado
+- A CLI reconhece um servidor OpenSSH para Windows pela identificação que o servidor envia, sem flag nova e sem campo novo no host
+- `stdout_base64` e `stderr_base64` aparecem no JSON de `exec`, `sudo-exec` e `su-exec`, em um host e em frota, só quando o texto entregue perdeu bytes que não são UTF-8, e trazem os bytes originais
+- O `--truncate-content` remove um campo base64 longo em vez de cortar, porque um base64 cortado engana quem lê
+- `remote_process_may_be_running` aparece como `true` no envelope de erro, e no item de cada host em uma frota, quando a CLI não conseguiu confirmar que o processo remoto terminou
+- Cada host de uma frota ganha `truncated_stdout` e `truncated_stderr` no JSON, presentes só quando `true`, e o modo texto mostra `(stdout was truncated)` ou `(stderr was truncated)`, quando antes uma saída cortada na frota não avisava nada
+- O modo texto mostra um aviso, em inglês ou português, quando o processo remoto pode continuar rodando, e outro quando a saída mostrada perdeu bytes
+- O modo texto avisa também quando um erro em um host pode ter deixado parte do trabalho remoto feita, como depois de um comando que começou e foi cortado pelo prazo
+- O texto que um comando já imprimiu não se perde mais quando o prazo vence, a sessão cai ou chega um Ctrl+C: um host imprime esse texto no stdout como um resultado normal com `exit_code: null`, antes do erro, e uma frota o guarda no resultado daquele host
+- Para quem usa a biblioteca, `SshClientTrait` ganha `is_windows_server()` e `remote_may_still_run()`, os dois com padrão `false`, e `set_abort_elevation()` e `take_partial_output()`, os dois com um padrão que não faz nada, então uma implementação existente continua compilando
+- Para quem usa a biblioteca, `ssh_cli::ssh::packing` ganha `Elevation` e `SshCliError` ganha as variantes `Cancelled`, `RemoteRefused`, `ExitStatusMissing` e `UploadUnfinished`
+- Para quem usa a biblioteca, `SshClientTrait` também ganha `is_closed()`, `command_started()`, `run_packed()` e `upload_into()`, todos com um padrão, e `ssh_cli::errors` ganha `HostVerdict` e `io_error_is_retryable`
+- Cada host que falha em `exec-batch`, `scp-batch`, `sftp-batch`, `health-check-batch` e `vps doctor --probe-ssh` traz `error_code` e `retryable` ao lado do texto `error`, então o agente repete só os hosts em que isso adianta
+- Um host que o `--fail-fast` não iniciou tem `error_code` `not_attempted` e `retryable: true`, e um host parado por sinal tem `cancelled` e `retryable: false`, mesmo com `--fail-fast`
+- `skipped` no `sftp-transfer` e nos resultados do `sftp-batch` conta os links, FIFOs e dispositivos que uma árvore deixou de fora, que antes eram pulados sem aviso nenhum, e o modo texto mostra a contagem quando ela não é zero
+- `tunnel_closed` ganha o `reason` `session_closed`, para uma conexão que morreu com o túnel aberto
+- `tunnel_closed` ganha `forwards_failed`, as conexões de `forwards_served` que nunca chegaram ao destino
+- O `--tls-ca <PATH>` no `vps add` e no `vps edit` guarda a CA (autoridade certificadora) que assina o servidor daquele host, e o SSH-over-TLS passa a confiar só nas CAs desse arquivo PEM, no lugar das públicas
+- O `--no-tls-ca` no `vps edit` volta às CAs públicas, como o `--no-tls` também faz, e `vps list`, `vps show`, `vps export` e `vps import` levam o campo `tls_ca`
+- Uma chave privada RSA agora autentica, de um arquivo de 2048 bits ou mais ou do agente SSH, assinada com SHA-512 ou SHA-256, quando antes o cadastro a aceitava e a conexão falhava
+- Um servidor que só tem chave de host RSA agora é aceito, com as mesmas assinaturas
+- O `tls acme issue` ganha `next_command` no JSON, a chamada `tls acme complete` a rodar em seguida, e quando a CA não pede desafio `dns_name` e `dns_value` vêm vazios e só falta esse comando
+
+### Alterado
+- Mudança de comportamento: o `exec` envia o comando exatamente como foi escrito e quem roda é o shell de login do usuário remoto, como faz `ssh host comando`, quando antes a CLI embrulhava todo comando em `sh -c`
+- Esse embrulho entrou na 0.5.4 e nenhuma nota de release registrou, então esta entrada registra agora
+- Um comando que depende do `sh` para um usuário com outro shell de login agora precisa dizer isso, por exemplo `sh -c '...'`
+- O `sudo-exec` continua rodando o comando por `sh -c` no servidor, e o `su-exec` agora usa `su - root -c`, com `cat >/dev/null; ` antes do comando para esvaziar a entrada dele, e com senha os dois começam com um `echo` de uma marca aleatória
+- Mudança de comportamento: o `sudo-exec` e o `su-exec` com senha saem com 74 quando essa marca não volta, com `remote_refused` quando o comando acaba ou `ssh_timeout` quando ele espera até o prazo, quando antes um comando forçado que ignorava o pedido podia sair com 0
+- Mudança de comportamento: quando um comando forçado desses espera a entrada, os dois agora esperam até o prazo e saem com 74 e `ssh_timeout`, porque a senha não é enviada
+- Mudança de comportamento: uma frota com `--step` agora para os passos de um host quando o passo zero sai com 127, como um host só já fazia, e os outros hosts continuam
+- O resultado desse host guarda a saída já recebida e o `error` dele diz que os passos restantes não rodaram
+- Mudança de comportamento: uma sessão que cai antes de o código de saída chegar agora é erro, quando antes a frota mostrava sucesso
+- Mudança de comportamento: um comando que começou e foi cortado pelo prazo, por um sinal ou por uma sessão perdida sai sempre com `retryable: false`, mesmo com o fim confirmado, e a sugestão manda conferir o efeito antes, quando antes o timeout dizia `retryable: true`
+- Um comando que passa do prazo pode levar até cerca de 6 segundos a mais para voltar, porque a CLI espera até 2 segundos depois do TERM, até 2 segundos depois do KILL e até 2 segundos por um último KILL quando um processo conhecido continua vivo
+- Mudança de comportamento: um timeout depois que o comando começou, em servidor que não é OpenSSH, em Windows, sem `ps` ou com um comando forçado que ignora o comando pedido, traz sempre `remote_process_may_be_running: true`, porque só uma lista completa de processos de um servidor OpenSSH prova o fim, a menos que o comando tenha terminado sozinho antes do primeiro sinal
+- Mudança de comportamento: a saída 74 sozinha não quer mais dizer que repetir adianta, então decida por `retryable`: disco cheio, permissão negada, certificado TLS recusado ou recusa do servidor saem com 74 e `retryable: false`, quando antes diziam `true`
+- Mudança de comportamento: uma recusa do servidor tem `error_code` próprio, `remote_refused`, com exit 74 e `retryable: false`, para `scp`, `sftp`, túnel reverso negado, comando recusado e subsistema recusado
+- Mudança de comportamento: `sftp rm`, `sftp rmdir`, `sftp mkdir` e `sftp rename` saem com `retryable: false` quando a resposta se perde depois do envio do pedido, porque a mudança pode ter acontecido, enquanto um prazo que vence antes do pedido ainda pode ser repetido
+- Mudança de comportamento: um comando que termina sem código de saída agora é o erro `exit_status_missing`, com exit 74 e `retryable: false`, quando antes saía com 0, então um equipamento que nunca envia código de saída agora falha
+- A saída desse comando continua sendo impressa, e os comandos `--step` depois dele não rodam
+- Mudança de comportamento: `--password`, `--key` ou `--use-agent` na linha de comando não cai mais para as credenciais salvas, então uma chave recusada falha, quando antes a senha salva entrava e a resposta era `ok`
+- Mudança de comportamento: um túnel cuja conexão morreu termina com `reason` `session_closed`, `ok: false` e exit 74, e uma falha fatal de quem escuta na porta local termina com `accept_error` e exit 74, quando antes os dois saíam com 0
+- Mudança de comportamento: o `sftp upload` para um arquivo que ainda não existe grava com um nome temporário na mesma pasta e renomeia no fim, então uma interrupção não deixa metade do arquivo com o nome final
+- Um arquivo que aparece com esse nome final durante o envio fica como está, e o envio falha com `remote_refused`
+- Mudança de comportamento: o `sftp download` de um arquivo que cresce durante a cópia agora termina no tamanho que ele tinha no começo, como faz o `scp`, quando antes seguia o arquivo até o fim dele ou até o prazo
+- Mudança de comportamento: estas chamadas agora são recusadas com exit 64: duas origens com o mesmo nome final, nome inválido dentro de uma árvore, destino local que é FIFO, dispositivo ou link para pasta, segredo vazio e duas flags `--*-stdin` na mesma chamada
+- Um segredo vazio é recusado também por argumento, quando antes `vps edit --sudo-password ""` gravava vazio por cima do antigo, e `--clear-sudo-password`, `--clear-su-password` ou `--no-key` apaga um segredo guardado
+- Mudança de comportamento: o `sftp` recusa com exit 64 um FIFO ou um dispositivo no servidor, como origem ou como destino de um arquivo, e o `sftp download --recursive` recusa uma pasta de origem que é link
+- Em um download de frota, dois arquivos com o mesmo nome final dão `invalid_argument` na linha do host, e o lote sai com 1
+- Mudança de comportamento: o `vps export -o` e os downloads de `scp` e `sftp` recusam com exit 64 um arquivo local do perfil em uso, como `config.toml`, `secrets.key`, `known_hosts`, `active`, `lang` e a pasta `tls/`, quando antes gravavam por cima dele
+- Mudança de comportamento: `vps add`, `vps edit` e `vps import` recusam com exit 64 uma opção de TLS em um host com o TLS desligado, então passe `--tls` junto, enquanto um host já guardado nesse estado continua conectando sem TLS
+- Mudança de comportamento: `vps edit --no-tls` também apaga o SNI e os caminhos do certificado e da chave de cliente guardados, que antes ficavam no registro
+- Mudança de comportamento: com `--allow-plaintext-secrets` em um perfil sem chave, um segredo que começa com `sshcli-enc:` é recusado com exit 64, porque o cadastro o leria de volta como um valor cifrado
+- Mudança de comportamento: em Linux o SIGHUP, que chega quando o terminal fecha, agora pede parada como o SIGTERM e sai com 129, um SIGHUP repetido não força a saída enquanto SIGINT ou SIGTERM depois dele força, e o `nohup` continua protegendo o processo
+- Mudança de comportamento: o `scp` envia o nome real do arquivo, inclusive com barra invertida em servidor POSIX, e o `scp upload` recusa com exit 64 um arquivo local com quebra de linha no nome, que o `sftp upload` aceita com um caminho remoto completo sem a quebra
+- Em servidor POSIX o caminho remoto do `scp upload` e do `scp download` de um único arquivo pode ter quebra de linha, enquanto o `sftp` recusa com exit 64 um caminho remoto com caractere de controle
+- Mudança de comportamento: o `scp` de vários arquivos recusa um arquivo quando o destino já tem uma pasta com o nome dele
+- Um servidor sem algoritmo em comum com a CLI agora traz `retryable: false`, porque a mesma tentativa terminaria do mesmo jeito
+- Mudança de comportamento: um `--secrets-key-file` sem permissão de leitura sai com 74, quando antes saía com 64, e um `secrets.key` que é pasta, é grande demais ou não é texto sai com 64, quando antes saía com 74
+- Um arquivo de chave privada que não existe sai com 66
+- Para quem usa a biblioteca, `exit_code_is_retryable` agora só diz sim para a saída 69, e na saída 74 só o `is_retryable()` do erro sabe
+- Mudança de comportamento: o `vps import`, com ou sem `--allow-incomplete`, é recusado com exit 64 quando trocaria um host existente e perderia uma credencial guardada ou as configurações de TLS dele, incluindo o próprio TLS e o SNI, ou liberaria o `sudo` em um host que está com ele desligado, e então nada é importado. Um arquivo que traz outro método de login é aceito, e ele substitui a senha ou a chave antiga daquele host
+- Para liberar o `sudo` de propósito, rode `vps edit <NAME> --enable-sudo` antes do import
+- Mudança de comportamento: quando um cadastro cifrado não tem o `secrets.key`, a saída é 69 se o cofre do sistema não respondeu e 65 se ele respondeu que não tem a chave, quando antes os dois casos saíam com 65
+- Mudança de comportamento: com `--use-keyring`, uma chamada que grava uma chave ou um cadastro cifrado sai com 69 quando o cofre do sistema não responde, e nenhuma segunda chave nasce em `secrets.key`, enquanto uma leitura ainda usa o `secrets.key` quando esse arquivo abre o cadastro
+- Mudança de comportamento: o `secrets init` sem `--force` sai com 64 quando os segredos guardados já abrem com uma chave, onde quer que ela esteja, quando antes podia criar uma segunda
+- Mudança de comportamento: no Linux e no macOS, quando o `config.toml` é um link seu, a gravação vai para o arquivo apontado e mantém o link, quando antes o link era trocado por um arquivo comum, e sai com 74 sem mudar nada quando esse arquivo não pode ser gravado ou é de outro usuário, e essa gravação também trava a pasta do arquivo verdadeiro, então um `config.toml.lock` aparece lá também, e chamadas por qualquer uma das pastas esperam uma pela outra
+- Mudança de comportamento: o `secrets init --force` sai com 64 quando o `secrets.key` é um link, ou quando o `config.toml` é um link e a pasta do arquivo verdadeiro tem outro `secrets.key`, então ponha o próprio arquivo da chave no lugar do link dele, ou apague essa outra chave, e só depois faça a troca
+- Guardar a primeira senha por um link do `config.toml` também sai com 64 quando a pasta do arquivo verdadeiro tem outro `secrets.key`, porque o cadastro deixaria de abrir por lá
+- Mudança de comportamento: o `--timeout` agora limita `tls acme account create`, `tls acme issue` e `tls acme complete`, que sem ele param em 120 segundos, e `--timeout 0` sai com 64 ali
+- Mudança de comportamento: o `tls acme issue --staging` é recusado com exit 64 quando o servidor da conta é outro ou não está gravado, e o `tls mtls import` é recusado com exit 64 quando a chave não é par do certificado
+- Mudança de comportamento: uma conta ACME guardada ou um pedido ACME pendente que não é válido, e um certificado de cliente que não serve com a chave dele, agora saem com 64 e `retryable: false`, quando antes saíam com 74 e `retryable: true`
+- Uma regra do `sudoers` que lista o texto exato do comando agora precisa incluir o prefixo `exec </dev/null; ` que o `sudo-exec` põe antes do comando quando envia uma senha, e também a linha do comentário quando você passa `--description`
+- O `--description` vai em uma linha de comentário própria antes do comando, então o número da linha nos erros do shell sobe 1, e um `ForceCommand` que confere o começo do comando vê esse comentário
+- Em servidor Windows o `--description` é validado como antes e não é enviado, porque `#` não é comentário no `cmd`
+- Mudança de comportamento: `truncated_stdout` e `truncated_stderr` saem `true` quando o prazo vence ou a sessão cai depois do código de saída e antes de o servidor avisar o fim da saída, porque o texto pode estar incompleto, e o código de saída real continua valendo
+- Mudança de comportamento: `exec`, `sudo-exec` e `su-exec` em um host agora podem ter um resultado no stdout mesmo quando falham por timeout, sessão perdida ou Ctrl+C, então decida pelo código de saída, e não pelo stdout vazio
+- Mudança de comportamento: um cancelamento de `exec`, de frota, de `scp` ou de `sftp` tem erro próprio, com `error_code` e `error_class` `cancelled`, `retryable: false` e o texto `operation cancelled by signal`, quando antes era classificado como erro de configuração ou argumento inválido
+- A saída de um cancelamento continua 130 ou 143, e o envelope de erro em JSON só é impresso quando o processo remoto pode continuar rodando ou quando um envio cortado pode ter mudado um arquivo no servidor
+- A constante pública `OPERATION_CANCELLED_MSG` mudou de texto, de `operation cancelled by user` para `operation cancelled by signal`, e os itens cancelados de uma frota ou de um lote de `scp` ou `sftp` mostram o texto novo
+- As datas mantêm o mesmo formato byte a byte, e duas entradas raras mudaram: um segundo bissexto `:60` é guardado como `:59`, e um instante que passa do ano 9999 em UTC é recusado
+- Mudança de comportamento: o `sftp ls` lista os itens na ordem em que o servidor os envia, quando antes uma pasta grande o bastante para precisar de várias respostas saía com essas respostas na ordem inversa, mudança que vem da `russh-sftp` 4
+- Mudança de comportamento: o arquivo parcial de um download por `scp` ou `sftp` agora é `<random>.ssh-cli.partial` na pasta do destino, quando antes era `{path}.ssh-cli.partial`, então uma busca por `{path}*` não o acha mais, e o sufixo não mudou
+- Um arquivo parcial deixado por um processo morto à força não é mais reaproveitado pelo download seguinte, então apague-o à mão
+- A ajuda do `--password`, do `--sudo-password`, do `--su-password` e das formas `-stdin` deles agora diz que a senha vai para todo host da chamada, o que já era assim e inclui um host sem senha guardada
+- BREAKING para quem usa a biblioteca, structs públicas ganharam campos: `ExecutionOutput` e `HostExecResult` ganham `stdout_raw` e `stderr_raw`, `HostExecResult` também ganha `remote_process_may_be_running`, `truncated_stdout` e `truncated_stderr`, `ExecutionJson` ganha `stdout_base64` e `stderr_base64`, `ExecHostJson` ganha esses dois, `remote_process_may_be_running`, `truncated_stdout` e `truncated_stderr`, e `ErrorEnvelope` ganha `remote_process_may_be_running`
+- A mesma mudança vale para `verdict` em `HostExecResult`, `HostScpResult` e `HostHealthResult`, `skipped` em `TransferResult`, `ScpHostJson` e `SftpTransferJson`, `error_code` e `retryable` em `ExecHostJson`, `ScpHostJson` e `HealthHostJson`, `use_agent` e `agent_socket` em `HealthCheckRequest`, e `stopped_by_session_closed` em `TunnelStats`
+- `TunnelCloseReason` também ganha `SessionClosed`, `ssh_cli::i18n::Message` ganha variantes, e `ssh_cli::output::print_sftp_transfer_json` agora recebe um `&TransferResult`
+- BREAKING para quem usa a biblioteca, `PackedCommand` ganha `mark`, a linha que precisa chegar antes de a senha ser enviada, então rode um comando empacotado com `run_packed`
+- BREAKING para quem usa a biblioteca, `ssh_cli::secrets::init_primary_key` não recebe mais `force`, porque só o `secrets init --force` troca uma chave, e `SshClient::open_sftp` devolve uma sessão desta crate no lugar da `SftpSession` da `russh-sftp`
+- BREAKING para quem usa a biblioteca, TLS: `tls::commands::run_tls_command` ganha `timeout`, `tls::acme_complete` ganha `deadline`, `TlsConnectOptions` ganha `root_ca`, e o `extra_root_pem` de `TlsClientOptions` agora é `root_ca`, que substitui as CAs públicas em vez de somar a elas
+- BREAKING para quem usa a biblioteca, mais campos públicos: `tls_ca` em `VpsRecord`, `MaskedVpsJson`, `ExportHostJson`, `ImportHostEntry` e `VpsAction::Add`, `tls_ca` e `no_tls_ca` em `EditRequest` e `VpsAction::Edit`, `forwards_connected` em `TunnelStats`, e `forwards_failed` em `TunnelClosedInput` e `TunnelClosedJson`
+- O `key_path_string` de `SshAuthArgs` agora devolve um `Result`, porque recusa um caminho que não é UTF-8, e a constante `TUNNEL_SIGNAL_POLL_INTERVAL_MS` saiu
+- Migração: código que monta uma dessas structs à mão põe `None` nos campos novos do tipo `Option`, `false` nos campos novos do tipo `bool` e 0 em `skipped` e `forwards_failed`
+
+### Removido
+- BREAKING para quem usa a biblioteca, o aborto por marca no processo saiu de `ssh_cli::ssh::packing`: `new_remote_job_marker`, `is_remote_job_marker`, `wrap_with_abort_marker` e `pack_abort_pkill` não existem mais, e `ssh_cli::ssh` não reexporta mais `pack_abort_pkill`
+- Não há substituto para chamar, porque o cliente agora aborta sozinho
+- BREAKING para quem usa a biblioteca, `Rfc3339Utc` não expõe mais um tipo do `chrono`: `from_utc`, `as_datetime`, `into_inner` e as conversões de e para `DateTime<Utc>` não existem mais
+- Migração: monte o valor com `Rfc3339Utc::try_new` a partir de texto RFC 3339, e leia com `to_rfc3339`
+- BREAKING para quem usa a biblioteca, `Rfc3339Utc` e `HttpsUrl` leem texto com `FromStr` no lugar de `TryFrom<&str>`, então use `.parse()`
+
+### Corrigido
+- O `dry-run.schema.json` recusava um plano real reduzido com `--select`, `--limit` ou `--truncate-content`, porque exigia três contagens que só o plano do `vps import` tem
+- As descrições de 21 schemas prometiam campos, opções e códigos que o programa não tem, como `--tags` em comandos sem essa opção, e agora seguem o código
+- O `sftp upload` e o `sftp download` ignoravam o `--recursive` em frota com `--src` e `--dest`, e agora recusam com 64, como já faziam em um host
+- O `vps edit --no-key` apagava a passphrase guardada da chave sem avisar, e agora o `updated` também lista `key_passphrase` quando havia uma
+- O plano do `--dry-run` de `secrets init` mostrava `keyring` como false com o `--use-keyring` global, embora a execução real use o cofre do sistema
+- O `ssh-cli --help` descrevia o exit 73 como falha ao criar o arquivo de configuração, mas ele quer dizer que nenhuma pasta pessoal foi achada, e uma gravação que falha sai com 74
+- O aviso de execução dentro de Flatpak ou Snap nunca aparecia, nem com `-v`, porque era gravado antes de a CLI ler essa opção, e agora aparece
+- O `exec` falhava com código 1 em servidor Windows, porque todo comando chegava embrulhado em `sh -c` e o Windows não tem `sh`
+- O timeout não encerrava o processo remoto, nem no Linux, e o erro dizia ao agente que podia repetir o comando
+- A CLI agora pede o fim do comando com TERM e depois força com KILL, e antes lê o que já tinha chegado, então um comando que terminou a tempo devolve o código de saída real
+- Em um servidor OpenSSH em Unix, outros canais da mesma conexão listam os processos com o `ps`, e a própria CLI escolhe os do comando, envia o sinal a eles pelo número e confere que nenhum sobrou, sempre pelo parentesco dentro dessa conexão e nunca pelo texto do comando
+- Isso inclui um processo com grupo próprio na mesma sessão, como o que o `timeout 100 y` inicia
+- Isso cobre o que o sinal do canal SSH não alcança: o login como root no OpenSSH 7.9 a 9.7, que recusa o sinal, e um processo que ignora TERM ou redirecionou a saída
+- `sudo-exec` e `su-exec` enviam o sinal a esses processos com o mesmo `sudo` ou `su`, porque o usuário de login não consegue, e a senha vai só pelo stdin do canal
+- O aborto só envia a senha de novo depois que o servidor a aceitou, então uma senha errada não acrescenta falha de login à conta, exceto nos casos descritos abaixo
+- Se o `sudo` ou o `su` não confirma que enviou os sinais, o aborto desiste, e o erro traz `remote_process_may_be_running: true`
+- Quando um processo conhecido continua vivo no fim, a CLI envia um último KILL e informa `remote_process_may_be_running: true`
+- Um comando que terminou sozinho antes do primeiro sinal sai com `retryable: false`, porque repetir faria ele rodar duas vezes
+- Um passo que falha depois de um `--step` anterior ter terminado, e uma falha ao escrever o resultado na tela, também saem com `retryable: false`, porque o trabalho remoto já aconteceu
+- Ctrl+C e SIGTERM agora encerram o comando remoto pelo mesmo caminho, quando antes um comando que não imprimia nada só reagia no fim do prazo
+- Em um host e com o fim confirmado, a saída continua 130 ou 143 sem imprimir erro, e o stdout traz só o que o comando já tinha impresso
+- Em um host e sem confirmação a CLI saía calada, e agora mostra o aviso em modo texto, ou um envelope de erro com `error_code` `cancelled` em modo JSON, antes de sair com 130 ou 143
+- Uma frota imprime o lote dela em vez desse envelope, com o aviso em cada host cujo fim não foi confirmado
+- Um segundo Ctrl+C ou SIGTERM envia KILL e volta na hora em um host, e na frota em até 2 segundos, o tempo que cada host tem para entregar o texto dele: o texto já recebido é mantido, o erro traz `remote_process_may_be_running: true`, e o processo remoto pode continuar vivo
+- Depois desse segundo sinal uma frota mostrava um texto interno como `task 17 was cancelled`, e o `health-check` mostrava `task-0` no lugar do nome do host, e agora cada host tem o nome dele e o erro `operation cancelled by signal`
+- Ctrl+C ou SIGTERM enquanto a CLI conectava ou autenticava só valia no fim do prazo, e agora é tratado como cancelamento sem esperar o prazo
+- Um `health-check` de frota cancelado omitia os hosts que não tinham começado, e agora cada um aparece com um erro que começa com `not attempted`
+- Um código de saída acima de 31 bits, comum em falha no Windows, não vira mais -1, e aparece como o número negativo que as ferramentas do Windows mostram
+- Um comando remoto encerrado por sinal, por exemplo por falta de memória, voltava como sucesso com `exit_code: null`
+- O `exit_code` agora é 128 mais o número do sinal, como 137 para KILL e 143 para TERM, ou 255 quando o sinal não tem número portável, a CLI sai com 1 e a frota mostra `ok: false`
+- O `scp` de ou para um servidor Windows tratava as aspas simples como parte do nome do arquivo e terminava em um exit 66 falso
+- Um caminho como `C:\logs\app.txt` em servidor Windows agora dá o nome local `app.txt` nos downloads em lote e em frota do `scp` e do `sftp`
+- Nos outros servidores um nome de arquivo remoto com barra invertida ou caractere de controle é recusado nesses downloads, o que o `sftp` já fazia e o `scp` em lote agora também faz
+- Um download em lote do `sftp` aceita uma pasta local digitada como `../pasta`, que antes era recusada, e um nome vindo do servidor continua sem poder sair dessa pasta
+- O código 127 no primeiro comando de `exec`, `sudo-exec` ou `su-exec` em um host descartava a saída que o servidor já tinha mandado, e agora essa saída é impressa, enquanto os comandos `--step` seguintes continuam sem rodar
+- Um download por `sftp` com o prazo vencido deixava um arquivo `.ssh-cli.partial` na pasta local, e um download de frota por `scp` também podia deixar depois de um segundo Ctrl+C ou SIGTERM, e agora esse arquivo é removido
+- Dois downloads ao mesmo tempo para o mesmo destino local usavam o mesmo arquivo parcial e podiam gravar um arquivo corrompido com `ok: true`, e um download por `scp` de um arquivo remoto que não existe apagava o arquivo parcial do outro
+- Cada download agora tem o seu arquivo parcial, e no destino fica o último a terminar
+- Ctrl+C ou SIGTERM durante um `scp` ou `sftp` com um servidor que parou de responder só valia no fim do prazo, e agora para a transferência sem esperar o prazo
+- Um passo que falha em uma frota não descarta mais a saída dos passos anteriores, e a conexão desse host sempre é fechada
+- Uma frota não inicia passo novo depois de Ctrl+C ou SIGTERM
+- O `secrets init --force` podia perder toda senha guardada quando falhava ou era morto no meio, e agora a chave nova fica em `secrets.key.next`, ou em uma segunda entrada do cofre do sistema quando a chave mora lá, até o cadastro ser salvo, então sempre existe uma chave que o abre
+- Depois de uma interrupção assim o cadastro continua abrindo sem nenhum passo do usuário, mas nunca apague o `secrets.key.next`, porque ele pode ser a única chave que o abre, e rode `secrets init --force` de novo para terminar a troca
+- O `secrets init --force` com `--secrets-key-file` agora troca a chave de verdade: o arquivo só é lido como a chave antiga, a chave nova vai para o perfil, e a chamada sai com 64 quando outro `.toml` da mesma pasta usa a mesma chave
+- O `sftp` com uma árvore ou com vários arquivos podia gravar duas origens no mesmo nome e responder sucesso, e agora os nomes são conferidos antes da primeira gravação, e um nome que não é UTF-8 é recusado em vez de ser alterado
+- Um caminho em `--key`, `--agent-socket`, `--tls-client-cert` ou `--tls-client-key` que não é UTF-8 era alterado e podia apontar para outro arquivo, e agora sai com 64 antes da conexão
+- O `scp` contra um servidor sem o programa `scp` responde `remote_refused`, e não que o arquivo não foi encontrado
+- Uma resposta que não é do protocolo `scp`, como a de um servidor que só aceita SFTP, também é `remote_refused`, com exit 74 e `retryable: false`, e a mensagem indica o `sftp`
+- A limpeza de um download podia apagar um arquivo que já estava pronto, e agora ela deixa de agir no momento em que o arquivo recebe o nome final
+- Com o cofre do sistema o mesmo `--config-dir` relativo digitado em duas pastas dividia uma entrada, e um perfil podia trocar a chave do outro, e agora a entrada segue o caminho absoluto, enquanto uma chave guardada antes ainda é lida
+- Um processo da mesma sessão que perdeu o pai e tem um grupo próprio podia continuar vivo sem o aviso, e agora ele fica vivo com o aviso, `remote_process_may_be_running: true` e `retryable: false`
+- Quando o cofre do sistema trava sem responder, um SIGINT, SIGTERM ou SIGHUP agora faz a CLI esperar até 4 segundos por ele e sair com o código do sinal, sem envelope JSON, e as senhas guardadas continuam abrindo
+- O `sftp upload` para uma pasta em que o servidor proíbe renomear ou apagar podia falhar ou deixar um arquivo temporário, e agora grava direto no nome final
+- Em uma pasta de um servidor OpenSSH que deixa criar e não deixa apagar, o envio termina com sucesso, uma linha de erro no stderr traz o caminho do `.ssh-cli.partial` que sobrou, e os próximos arquivos da pasta vão direto para o nome final
+- O `scp upload` de um arquivo local sem permissão de leitura podia deixar um arquivo vazio no servidor, e agora falha antes de criar algo lá
+- O `scp upload` de um arquivo que se anuncia com tamanho 0 e tem conteúdo, como em `/proc`, esvaziava o arquivo do servidor e saía com 0, e agora sai com 64 e deixa esse arquivo como estava
+- O `sftp upload` de um arquivo de `/proc` ou de um log em uso falhava com saída 74, e agora envia o conteúdo, que no caso do log é o que existia no começo, enquanto um arquivo de `/sys` sai com 74 e `retryable: false`
+- O `sftp download` dava ao arquivo a hora da cópia, e agora mantém a data do arquivo remoto, como faz o `scp download`, enquanto uma pasta nova de uma árvore continua com a hora da cópia
+- Uma data que o sistema de arquivos local recusa não faz o download falhar
+- A abertura de uma sessão `sftp` tinha um limite fixo de 10 segundos com qualquer `--timeout`, e agora o limite é o `--timeout`
+- Um servidor `sftp` que para de responder agora termina em `ssh_timeout`, quando antes podia dar `channel_failed`, e a saída continua 74
+- O `scp upload` ficava parado até o prazo e falhava com `ssh_timeout` quando a conexão ou o `scp` do servidor acabava no meio do envio, e agora percebe na hora e falha com `channel_failed`, ou com `remote_refused` quando o servidor recusou o arquivo
+- O `scp` falhava com `ssh_timeout`, mesmo com a cópia completa, quando um programa iniciado pelo login do servidor segurava o canal aberto depois do fim do `scp` de lá, e agora uma cópia completa dá sucesso assim que esse `scp` termina, e um arquivo baixado recebe o nome final antes dessa espera
+- Quando um sinal mata o `scp` do servidor no meio da cópia, a CLI agora diz isso, com `channel_failed` e `retryable: true`, e já não lê um aviso do login como motivo
+- O `secrets init` sem `--force` sai com 64 e já não deixa a chave criada enquanto `SSH_CLI_SECRETS_KEY` ou `SSH_CLI_SECRETS_KEY_FILE` estiver definida, a menos que `--secrets-key-file` informe a chave, e com `--force` só sai com 64 quando o cadastro guarda um segredo
+- A recusa de um arquivo do perfil vale também para um caminho por pasta inexistente seguida de `..`, e para `<perfil>/tls` antes de a pasta existir
+- O `sftp download --recursive` segue a mesma recusa: sai com 64 para um destino em `<perfil>/tls`, sem criar essa pasta, e para uma pasta com nome de arquivo do perfil
+- O `sftp upload` sobre um arquivo existente enviava o conteúdo com a permissão antiga ainda valendo, e agora primeiro tira as permissões de grupo e de outros que o arquivo local não tem
+- Um `sftp download` de um FIFO prendia o processo `sftp-server` no servidor, mais um a cada repetição, e agora o tipo é conferido antes de abrir o arquivo
+- O `--fail-fast` só valia para `exec`, `sudo-exec` e `su-exec`, e agora também para `scp`, `sftp`, `health-check` e `vps doctor --probe-ssh`, em que os hosts não iniciados aparecem com `error_code` `not_attempted` e `retryable: true`
+- Um túnel com todas as vagas ocupadas não saía no SIGTERM e não percebia que a conexão tinha morrido, e agora ele confere os dois enquanto espera
+- Excesso de arquivos abertos não encerra um túnel: ele espera e volta a aceitar conexões
+- Um host com prazo curto podia perder um túnel ocioso antes de o keepalive dar o veredito, e um cliente SOCKS calado segurava uma vaga até o fim, e agora nada disso acontece
+- Um comando ou um subsistema que o servidor recusava esperava até o prazo, e agora falha na hora
+- Uma conexão que caía durante a autenticação saía como senha errada, e agora é `connection_failed`, enquanto excesso de tentativas é `authentication_failed` quando o servidor avisa
+- Uma falha do agente SSH só ia para o log, e agora o motivo está na mensagem, com exit 77, e os erros de `health-check` e `tunnel` dizem qual host falhou
+- O `health-check` ignorava `--use-agent` e `--agent-socket`, e agora usa os dois
+- Ctrl+C não interrompia a leitura de um segredo por `--*-stdin`, e agora interrompe
+- O `tls acme complete` perdia a chave privada quando a resposta do servidor não chegava, e agora a chave é salva antes de o pedido ser enviado, então repetir o `complete` termina o trabalho
+- Um cadastro que não pode ser lido, ou que é um link quebrado, era tratado como vazio, e agora é erro, e só um arquivo ausente conta como vazio
+- O `vps add` só com `--agent-socket` agora liga o agente, e o `vps add --check` não imprime mais `ok: true` antes do erro da conferência
+- O idioma do sistema é achado mesmo quando não é o primeiro da lista, como em `LANGUAGE=fr:pt_BR`, e mais erros e avisos saem nele no modo texto, enquanto o JSON continua em inglês
+- Uma frota em modo texto agora mostra o erro de cada host, como o motivo de uma recusa ou dos passos que não rodaram, no idioma escolhido e com o texto de uma chamada a um host só, enquanto o JSON continua em inglês
+- Uma frota agora diz `sudo/su disabled for this host (disable_sudo)`, o texto que um host só já usava
+- O prefixo `warning:` segue o idioma e vira `aviso:` em português, enquanto a ajuda e os cabeçalhos de lote continuam em inglês
+- O `--description` podia mudar o comando, como um com heredoc ou um terminado em barra invertida, e agora o comentário vai em uma linha própria antes do comando
+- Um servidor com `MaxSessions` baixo podia recusar o próximo arquivo ou o próximo `--step`, e agora a CLI pede o canal de novo por cerca de 1,5 segundo, então `MaxSessions 1` funciona
+- Um envio que para no meio agora avisa que o arquivo no servidor já pode ter mudado, por `scp` depois que o servidor recebeu o nome do arquivo, e por `sftp` quando ele grava direto no nome final
+- Um `scp upload` parado enquanto o servidor abre o destino, como em um FIFO que ninguém lê, agora pede ao `scp` de lá que termine, mas esse `scp` ainda pode ficar esperando lá, e o erro não diz isso, então confira no servidor antes de repetir
+- O `sftp ls` e o download de uma árvore continuavam recebendo uma pasta sem fim, e agora param com exit 64 assim que uma pasta passa de 100000 entradas
+- Os comandos ACME de rede ignoravam o primeiro sinal, e agora um sinal só os encerra
+- Um certificado recusado por causa do DNS agora mostra o motivo da CA com o nome e o valor do registro TXT que ela esperava, e repetir o `tls acme complete` enquanto a CA ainda confere não envia mais a resposta de novo
+- Uma resposta HTTP 408 ou 429 da CA agora sempre traz `retryable: true`, quando antes uma sem o tipo de limite de taxa do ACME saía com 64
+- O `tls mtls import` e o `tls acme complete` podiam deixar um certificado novo ao lado da chave antiga quando a segunda gravação falhava, e agora os dois ficam completos no disco antes de qualquer um receber o nome
+- Um erro de TLS agora sugere o conserto que serve para ele: `--tls-ca` para uma CA desconhecida, `--no-tls` para um servidor que não fala TLS, e `--tls` ou um certificado de cliente quando a conexão fecha sem motivo
+- O `vps add` e o `vps edit` recusavam como inválida uma chave privada com senha no formato PKCS#8, e agora a guardam
+- O `health-check` de um host podia falhar porque o servidor fechava a conexão antes, e agora informa o login que deu certo
+- Um `kill -9` durante uma gravação do cadastro deixava um arquivo que nada apagava, e agora ele é sempre `config.toml.tmp`, que a próxima gravação substitui
+- O relatório do `--max-output-bytes` em uma lista sem envelope, como a do `vps list`, não contava os registros cortados pelo tamanho, e agora conta
+- O `--max-output-bytes` em uma lista grande levava um tempo que crescia com o quadrado do tamanho da lista, e agora cada item é medido uma vez só
+- Um login com chave Ed25519 ou ECDSA esperava 1 segundo por um servidor que não anuncia os algoritmos de assinatura dele, e agora a espera só acontece quando chega a vez de uma chave RSA
+- Limites declarados, não escondidos: quando o `sudo` está escrito dentro de um `exec` comum, um login que não é root não consegue enviar sinal direto ao que o `sudo` iniciou, e o TERM chega a esse comando pelo próprio `sudo`, que o repassa
+- Um comando assim só pode continuar vivo se ignorar o TERM, e nesse caso o erro traz `remote_process_may_be_running: true`, então use o `sudo-exec` para um comando que precisa ser encerrado
+- Um processo que um `exec` comum passou para uma sessão própria, por exemplo com `setsid`, continua vivo de propósito, e o erro então traz `remote_process_may_be_running: true`, a menos que o processo já tivesse perdido o pai, como com `setsid -f`, e aí o aviso pode não vir
+- Um processo que passou para uma sessão própria e perdeu o pai antes de uma listagem do aborto o ver também pode escapar, sem o aviso, e também o que perdeu o pai e tem um grupo próprio onde o `ps` do servidor não mostra a sessão, como no macOS
+- A lista de processos precisa do `ps` no servidor, e sem ele, com um comando forçado que ignora o comando pedido ou em servidor que não seja OpenSSH, a CLI envia TERM e KILL pelo canal e responde sempre com `retryable: false`, e com `remote_process_may_be_running: true` mesmo que o processo tenha terminado, a menos que o comando tenha terminado sozinho antes do primeiro sinal
+- A mesma resposta vem quando um servidor OpenSSH não lista os processos a tempo, lista só uma parte deles ou não mostra nenhum do comando, e em um servidor muito carregado ou com rede lenta os 6 segundos do encerramento podem acabar antes do último KILL e deixar vivo um comando elevado, então confira no servidor antes de repetir
+- O texto que chega depois do prazo, enquanto a CLI encerra o comando, é descartado
+- Onde há um comando forçado configurado, por exemplo com `ForceCommand`, a listagem do aborto o executa de novo
+- O `sudo-exec` e o `su-exec` só enviam a senha depois de uma marca que o servidor imprime antes do `sudo` ou do `su`, então um comando forçado que ignora o comando pedido não a recebe, e a chamada sai com 74, com `remote_refused` quando esse comando acaba ou com `ssh_timeout` quando ele espera a entrada até o prazo
+- Um comando forçado que grava a entrada e repassa o comando pedido sem terminal ainda recebe a senha
+- Com um comando forçado, a saída 0 do `exec`, ou do `sudo-exec` sem senha, não prova que o comando pedido rodou, porque o código é o do comando forçado
+- Um comando forçado que só aceita um texto começado por `sudo` ou `su` recusa o `sudo-exec` e o `su-exec` com senha, porque um `echo` vem antes
+- Um comando forçado que roda o pedido dentro de um terminal, como o `script` e outros gravadores de sessão, não funciona com o `sudo-exec` e o `su-exec` com senha: a marca volta com outro fim de linha, então a senha não é enviada, de propósito, porque o terminal a repetiria na saída
+- Essa chamada sai com 74, com `ssh_timeout` no prazo quando o `sudo` ou o `su` pede a senha, ou com `remote_refused` na hora quando o `sudo` não pede, e aí o comando já rodou, então apague a senha guardada com `vps edit <NAME> --clear-sudo-password`
+- Um envio por `scp` interrompido, ou um envio por `sftp` sobre um arquivo que já existe, pode deixar metade do arquivo com o nome final, porque os dois gravam direto nele, e o mesmo vale para um arquivo novo em uma pasta em que o servidor recusa renomear ou apagar, e repetir o envio conserta
+- Dois envios ao mesmo tempo para o mesmo arquivo remoto podem sair os dois com sucesso e com o conteúdo misturado, por `scp` ou por `sftp` sobre um arquivo que já existe, como no `scp` do OpenSSH, então envie cada um com um nome próprio e troque com `exec` e `mv -f`
+- Um `scp upload` para um FIFO no servidor espera até o prazo e termina com `ssh_timeout`, enquanto o download de um FIFO do OpenSSH falha na hora com `remote_refused`
+- Um envio por `scp` sobre um arquivo existente mantém a permissão antiga até o fim da cópia, então quem lia o conteúdo antigo pode ler o novo enquanto ele chega, e o `sftp` não tem esse limite
+- Um envio sobre um arquivo existente termina com a permissão do arquivo local, como faz o `scp -p`, então um arquivo 644 enviado sobre um 600 o deixa em 644, por `scp` e por `sftp`
+- `kill -9` durante a gravação do `secrets.key`, de um export ou de um arquivo de TLS pode deixar um arquivo `.tmpXXXXXX` na mesma pasta, com acesso só do dono, e ele precisa ser apagado à mão quando nenhum `ssh-cli` estiver rodando
+- Esse arquivo e o `config.toml.tmp` guardam o que estava sendo gravado: uma chave, uma chave privada de TLS, ou o cadastro com os hosts e usuários legíveis e as senhas como estavam guardadas
+- Um servidor que mostra parte dos processos do comando e esconde os outros ainda pode fazer a CLI informar um fim que não aconteceu, e com `hidepid` a lista pode ser parcial, o que a CLI informa como fim não confirmado
+- O `sftp upload --recursive` falha em um servidor que proíbe `lstat`, porque é essa pergunta que impede a árvore de seguir um link
+- O `scp download` de um arquivo de `/proc` chega vazio, porque ele se anuncia com tamanho 0, e o `scp upload` de um deles sai com 64 e deixa o arquivo do servidor como estava, então use o `sftp`, que leva o conteúdo nos dois sentidos
+- Um arquivo de `/sys` tem menos conteúdo do que anuncia, então o `scp` e o `sftp` falham com saída 74 nos dois sentidos, e o `exec` com `cat` lê um remoto, enquanto o `sftp download` diz `retryable: true` ali embora a repetição falhe do mesmo jeito, e os dois envios dizem `false`
+- Um log que está vazio quando a cópia começa chega vazio, com saída 0, mesmo quando cresce durante a cópia
+- Um arquivo que cresce em um servidor que anuncia menos do que entrega é cortado no tamanho anunciado pelo `sftp download`, sem aviso
+- Um `kill -9`, uma queda de rede, um segundo Ctrl+C ou, fora do Linux, o terminal fechado podem deixar um arquivo temporário, que nesta máquina termina em `.ssh-cli.partial` e pode ser apagado quando nenhuma transferência está rodando
+- Um download por `sftp` sobre um link local para arquivo troca o link pelo arquivo
+- Um export com segredos feito antes de uma troca de chave só abre com a chave antiga
+- O `sudo-exec` e o `su-exec` esvaziam a entrada antes de o comando começar, mas no `su-exec` um arquivo de login do root que lê a entrada, como um `.bashrc`, roda antes disso e ainda pode ler a senha
+- Quando o `sudo` não pede senha, o `log_input` no `sudoers` pode gravar a que a CLI enviou, então apague a guardada com `vps edit <NAME> --clear-sudo-password`
+- Uma senha errada no `sudo-exec` pode contar como duas falhas na conta, porque o `sudo` pergunta de novo e encontra o fim da entrada
+- Quando um programa auxiliar do login vira root sem sessão própria, ou quando o `ps` do servidor não mostra o usuário real, o aborto pode tomar uma senha errada por aceita e enviá-la de novo, o que conta mais falhas na conta
+- Quando o `sudo` pede senha e a marca do `sudo-exec` só chega depois do prazo ou de um sinal de parada, a senha não é enviada e o comando não roda, mas o `sudo` conta uma falha de login na conta, mesmo com a senha certa, então aumente o `--timeout` antes de repetir, enquanto o `su-exec` não conta nenhuma
+- Com um login csh ou tcsh, o `--description` no `sudo-exec` e no `su-exec` pode falhar, porque esse shell não aceita quebra de linha entre aspas
+- Um servidor que não libera sessão nenhuma, como com `MaxSessions 0`, termina em `remote_refused`, ou em `ssh_timeout` quando o prazo é menor que cerca de 1,5 segundo, e uma vaga que continua ocupada termina em `channel_failed`
+- Um Ctrl+C depois do pedido de `sftp rm`, `sftp rmdir`, `sftp mkdir` ou `sftp rename` sai com 130 sem dizer que a mudança pode ter acontecido, e esses verbos podem levar duas vezes o prazo, uma para abrir a sessão e outra para o pedido
+- Linhas de log em nível de erro podem sair antes do envelope no stderr, então leia como envelope a última linha que abre como objeto JSON
+- O limite de 100000 entradas vale para cada pasta, então um servidor que inventa pastas sem fim só é parado pelo prazo
+- Um `tls acme account create` cortado no meio pode deixar na CA uma conta que a CLI não conhece, e cada repetição cria outra
+- Em uma máquina sem cofre do sistema, um cadastro cifrado sem o `secrets.key` dele sai com 69 e `retryable: true`, mas só restaurar esse arquivo ou passar `--secrets-key-file` resolve
+- Um servidor Dropbear encerra um processo só, então filhos de comando composto podem sobrar, e um filho que ignora TERM pode sobrar quando o processo principal já morreu
+- A parada no 127 não protege um servidor Windows, onde um comando que não existe sai com 1
+- Um arquivo local somente leitura enviado a um servidor Windows deve ficar somente leitura lá
+- O `scp` só reconhece um arquivo remoto que não existe quando o servidor responde em inglês
+- `sudo-rs`, BusyBox, o `su` do shadow, csh, fish, agenix, sops-nix, KWallet, KeePassXC, o Let's Encrypt de verdade e uma placa de rede física: NÃO VALIDADO, porque nenhum comando desta versão rodou neles
+- Windows e macOS: NÃO VALIDADO, porque nenhum comando desta release rodou em um deles de verdade, então as entradas sobre Windows descrevem o que mudou no código e um servidor simulado, não um resultado provado
+
+### Interno
+- `docs/MIGRATION.pt-BR.md` e `docs/RELEASE_CHECKLIST.pt-BR.md` prometiam que um `.commit_hash` de outra versão imprime `unknown`, enquanto o `build.rs` imprime esse hash com `-dirty`, então os documentos e o teste existente agora seguem o `build.rs`
+- A conferência do changelog em `tests/docs_conformance.rs` agora também lê a seção da 0.5.7
+- O `.cargo/audit.toml` não ignora mais nenhum advisory, porque a `rsa` 0.10.0 corrigiu o único que ele silenciava
+- `serde`, `serde_core` e `serde_derive` 1.0.229 agora são 1.0.230, e `pin-project-lite` 0.2.17 agora é 0.2.19, porque as versões antigas foram retiradas do crates.io
+- `elliptic-curve` 0.14.1 virou 0.14.3 junto com `p521` e `ecdsa`
+- `thiserror` 2.0.19 agora é 2.0.24, `syn` 3.0.0 agora é 3.0.10, `tokio-util` 0.7.18 agora é 0.7.20 e dependência direta ligada pela feature `ssh-real`, `log` 0.4.33 agora é 0.4.35 e `bitflags` 2.13.1 agora é 2.13.2
+- A `russh-sftp` 4.0.0 traz `jiff`, `jiff-core` e `jiff-static` 1.1.1, `portable-atomic` 1.15.0 e `portable-atomic-util` 0.2.8
+- A `rcgen` 0.14.8, que a `instant-acme` já usava, agora é dependência direta e opcional, ligada pela feature `tls`
+- O `russh` 0.67.1 traz `russh-util` 0.66.0, `russh-cryptovec` 0.66.2, `ssh-key` 0.7.1, `rsa` 0.10.0 e `ml-dsa` 0.1.3
+- Junto com elas o lock leva `argon2` a 0.6.0, `blake2` a 0.11.0, `crypto-bigint` a 0.7.12, `ctutils` a 0.4.9, `der` a 0.8.3, `module-lattice` a 0.2.7, `spki` a 0.8.1, `ssh-cipher` a 0.4.0 e `ssh-encoding` a 0.4.3
+- O lock ganha `crypto-primes` 0.7.2, `pkcs1` 0.8.0, `shake` 0.1.0, `ssh-derive` 0.4.2 e `web-time` 1.1.0, e perde `generic-array`, `iana-time-zone`, `iana-time-zone-haiku` e `android_system_properties`
+- As crates de WebAssembly do lock também mudaram: `wasm-bindgen` foi a 0.2.130, `js-sys` e `web-sys` a 0.3.107 e `gloo-timers` a 0.4.1
+- O `build.rs` só pede o commit ao git quando a pasta do projeto tem um `.git`, então uma cópia compilada dentro de outro repositório não mostra mais o commit do outro
+- Os documentos chamavam a saída do `exec` de crua, e agora dizem que ela não é escapada, que é convertida para texto UTF-8 e que os bytes perdidos voltam em base64
+- As duas skills de agente foram reescritas sem história de versão, abrem com os objetivos da CLI e corrigem regras que não batiam com o programa, como o `--step` vazio, os campos de uma frota e o que `vps add --check` deixa para trás
+- As skills, `README.md`, `docs/AGENTS.md` e `docs/HOW_TO_USE.md` agora dizem que o `exec` não repassa o stdin
+
+
 ## [0.5.6] - 2026-11-12
 
 ### Segurança
@@ -21,7 +329,7 @@
 - O `rustix` 1.1.4, marcado unsound pela RUSTSEC-2026-0486, agora é 1.1.6, e o `async-executor` 1.14.0 yanked agora é 1.14.1
 - O `deny.toml` pula o `num-bigint@0.4.8` com o motivo escrito, porque o russh 0.65 passou ao num-bigint 0.5 e o secret-service 5.2.0, a versão mais nova, ainda chega ao 0.4
 - O piso de segurança do russh estava escrito à mão em três lugares que ainda aprovavam a linha 0.62 vulnerável, e o `gap_dep_002_russh_patched_no_lock` e o gate `install-resolve` agora exigem `>= 0.65.0`, tirado da RUSTSEC-2026-0495
-- O `webpki-roots` 1.0.12 remove mais oito raízes destituídas: emSign Root CA - C1 e emSign ECC Root CA - C3 na 1.0.11, depois Buypass Class 2, Buypass Class 3, DigiCert Trusted Root G4, QuoVadis Root CA 1 G3, QuoVadis Root CA 3 G3 e Certigna Root CA na 1.0.12
+- O `webpki-roots` 1.0.12 remove mais oito raízes que perderam a confiança: emSign Root CA - C1 e emSign ECC Root CA - C3 na 1.0.11, depois Buypass Class 2, Buypass Class 3, DigiCert Trusted Root G4, QuoVadis Root CA 1 G3, QuoVadis Root CA 3 G3 e Certigna Root CA na 1.0.12
 - Gap 50: `ssh-cli secrets init --keyring` respondia `{"ok":true,...,"key_source":"none"}` e não gravava nada, porque `keyring = "3"` resolvia 3.6.3, que não tem feature default e caía num store `mock` no próprio processo
 - O mock guardava o valor na memória de um processo só, então o `secrets status` seguinte respondia `encryption_active:false` e o agente recebia um sucesso que não podia usar
 - A `keyring` agora é `4.2.0` com a feature `v1`, que habilita o Keychain no macOS, o Credential Manager no Windows e o Secret Service por zbus nos unix restantes, e falha fechado com exit 69 quando nenhum store responde em vez de escrever num mock
@@ -36,8 +344,8 @@
 - O arquivo continuava respondendo primeiro, então o `secrets status` seguinte respondia `xdg_file`, e todo segredo já em repouso falhava ao decriptar com a chave que o comando acabara de reportar como ativa
 - O mesmo defeito existia na direção inversa: rotacionar do cofre para o arquivo deixava a entrada do cofre viva e sombreando o arquivo
 - A guarda agora pergunta pelo PROFILE, e não pelo destino, então qualquer chave existente recusa a escrita sem `--force`, e o `--force` aposenta a outra fonte para sobrar exatamente uma chave na rotação
-- A1: a âncora TLS distribuía uma autoridade destituída: `webpki-roots` 1.0.9, `rustls-webpki` 0.103.15 e `webpki-root-certs` 1.0.9 ainda carregavam a `emSign ECC Root CA - G3`, cujas intermediárias eMudhra têm chave privada pública (Mozilla Bug 2083449, CVE-2026-111943, RUSTSEC-2026-0381/0382/0383)
-- O `cargo deny check` estava vermelho em `advisories`, e o cliente ACME e o TLS de saída montavam o `RootCertStore` a partir dessa lista
+- A1: a âncora TLS distribuía uma autoridade que perdeu a confiança: `webpki-roots` 1.0.9, `rustls-webpki` 0.103.15 e `webpki-root-certs` 1.0.9 ainda carregavam a `emSign ECC Root CA - G3`, cujas intermediárias eMudhra têm chave privada pública (Mozilla Bug 2083449, CVE-2026-111943, RUSTSEC-2026-0381/0382/0383)
+- O `cargo deny check` estava vermelho em `advisories`, e o SSH-over-TLS monta o `RootCertStore` a partir dessa lista, enquanto o cliente ACME usa o cofre de certificados do sistema
 - O mínimo agora é declarado no manifesto, `webpki-roots = "1.0.10"`, então um `cargo update` genérico não devolve a árvore para a versão comprometida sem quebrar o build
 - O lock resolve `rustls-webpki` 0.103.17 e `webpki-root-certs` 1.0.10, e o `cargo deny check` devolve advisories, bans, licenses e sources todos ok
 - A4: um gate novo compara o banco de advisory com a árvore resolvida: `scripts/check_advisory_hits.py` roda `cargo audit --json` e falha em qualquer achado de `vulnerabilities.list` ou em pacote yanked
@@ -62,9 +370,9 @@
 ### Adicionado
 - `scripts/check_markdown_format.py` transforma o contrato de formatação em gate executável, porque os Gaps 25 e 37 nomeavam "o linter de formatação" como critério de aceitação e esse linter não existia em lugar nenhum da árvore
 - O gate roda como `markdown-format` em `scripts/check_all_gates.py`, e com o gate `doc` a bateria passa a rodar catorze gates
-- Treze regras cobrem negrito, itálico, separador horizontal, bullet de asterisco, bullet terminado em ponto ou vírgula, H4 e mais fundo, contagem de H1, espaçamento de H1 e H2, a folga entre header e primeiro bullet, travessão fora de H3, blockquote decorativo e emoji
+- Quatorze regras cobrem negrito, itálico, separador horizontal, bullet de asterisco, bullet terminado em ponto ou vírgula, H4 e mais fundo, contagem de H1, espaçamento de H1 e H2, a folga entre header e primeiro bullet, travessão fora de H3, blockquote decorativo e emoji
 - `--selftest` prova que cada regra dispara no próprio fixture, porque um regex que não casa nada reporta árvore limpa pelo mesmo motivo que um alarme quebrado reporta ausência de fogo
-- `docs_rules/` e `docs_prd/` ficam declarados fora do escopo como material de origem importado, em vez de pulados em silêncio
+- `docs_rules/` e `docs-prd/` ficam declarados fora do escopo como material de origem importado, em vez de pulados em silêncio
 - `tests/gaps_v075_markdown_format_gate.rs` mantém o gate alcançável pela bateria, executável na árvore real e livre de import de terceiro
 - `src/secrets/keyring_store.rs` grava e lê numa thread de SO dedicada, porque o store do Linux estaciona num reator `async-io` e o processo roda um runtime Tokio multi-thread
 - `secrets::delete_key_from_keyring` remove a entrada do perfil atual, então um perfil apagado não deixa a chave primária no store da máquina para sempre
@@ -77,7 +385,7 @@
 - `docs/schemas/vps-show.schema.json` e `docs/schemas/vps-doctor.schema.json` publicam as duas formas por `anyOf`, no mesmo espírito de duas variantes que o `vps-export` usa desde o Gap 35, em vez de afrouxar o `additionalProperties` do schema, e usam `anyOf` e não `oneOf` porque `--truncate-content` e as flags só de coleção mantêm o registro inteiro, então um `oneOf` casaria as duas variantes
 - A6: todas as 48 folhas agora mostram bloco `Examples:` no `--help` enquanto o `-h` continua curto, e um teste roda cada argv publicado com `--help` anexado para provar que ele parseia contra o conjunto real de flags
 - `vps rename <NAME> <NEW_NAME>`, rename nativo: Antes disto, o único jeito de mudar o nome de um host era `vps export`, editar o arquivo e `vps import`
-- Isso é armadilha de perda de dado disfarçada de procedimento: o export redige todo segredo, então o import ou recusava o arquivo com exit 64 ou, com `--allow-incomplete`, gravava de volta um host sem senha, e o operador tinha de redigitar uma credencial que a ferramenta já guardava
+- Isso é armadilha de perda de dado disfarçada de procedimento: o export omite todos os segredos, então o import ou recusava o arquivo com exit 64 ou, com `--allow-incomplete`, gravava de volta um host sem senha, e o operador tinha de redigitar uma credencial que a ferramenta já guardava
 - Pior para host autenticado por agente, que perdia a autenticação por completo (ver a entrada em `Corrigido`)
 - Nome é rótulo de registro, não motivo para tocar no segredo dele
 - `vps edit <NAME> --name <NEW>` chega ao mesmo caminho a partir do verbo que o operador já usava, então as duas grafias existem e nenhuma é segunda implementação
@@ -129,7 +437,7 @@
 - BREAKING para builds, o MSRV agora é Rust 1.89, porque o `russh` 0.65 declara `rust-version = "1.89"`, enquanto a `keyring` 4 sozinha pedia 1.88
 - `scripts/check_all_gates.py` roda catorze gates, e o gate novo `doc` roda `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features` logo depois do `clippy`
 - `scripts/check_advisory_freshness.py` declara o teto de 7 dias como exceção operacional, com o motivo escrito ao lado
-- `skills/ssh-cli-pt/SKILL.md` e a cópia guardada em `~/Dropbox/ai/ai-llms/skills-nao-usadas/ssh-cli/SKILL.md` voltam a ser byte a byte iguais: 63 linhas que só existiam na cópia instalada foram medidas contra o binário e fundidas, e a única regra que ensinava o comportamento anterior a este release foi trocada pelo que `vps show a1 --select name,host` de fato devolve
+- `skills/ssh-cli-pt/SKILL.md` e a cópia instalada dessa skill voltam a ser byte a byte iguais: 63 linhas que só existiam na cópia instalada foram medidas contra o binário e fundidas, e a única regra que ensinava o comportamento anterior a este release foi trocada pelo que `vps show a1 --select name,host` de fato devolve
 - O MSRV subiu de 1.85.0 por causa da `keyring` 4.2.0, que declara `edition = "2024"` e `rust-version = "1.88.0"`, e o store zbus segue
 - A matriz E2E é E01 a E21, antes E01 a E18
 - `docs/CROSS_PLATFORM.md`, `docs/AGENTS.md`, `docs/COOKBOOK.md` e `INTEGRATIONS.md`, nos dois idiomas, agora nomeiam as 89 flags publicadas, onde nomeavam 39, 73, 85 e 68
@@ -280,11 +588,11 @@
 - Agora usa `tempfile`
 - O `cargo audit` não acusa mais o RUSTSEC-2026-0235: O `rkyv` só entrava no lock pelo `rust_decimal` opcional, e os dois saíram juntos
 - `docs/TESTING.md` e `docs/TESTING.pt-BR.md` listam toda suíte do disco: Eles agora catalogam as cinco suítes `gaps_v072_*` que faltavam e as quatro suítes novas `gaps_v073_*`, e o `every_suite_on_disk_is_catalogued_in_testing` falha quando uma suíte fica de fora
-- As duas skills do repositório recuperaram quatro regras de segurança que o corte de 4000 palavras tinha removido: O passo SANITIZE, a regra do `sudo` cru, a regra do TOFU e a forma persistente do `--disable-sudo` voltaram, pagas pelo corte de fórmuulas duplicadas
+- As duas skills do repositório recuperaram quatro regras de segurança que o corte de 4000 palavras tinha removido: O passo SANITIZE, a regra do `sudo` cru, a regra do TOFU e a forma persistente do `--disable-sudo` voltaram, pagas pelo corte de fórmulas duplicadas
 - A cópia instalada da skill de agente estava defasada: Era uma cópia antiga com 47 folhas que não conhecia `vps rename`, `vps edit --name`, `--lock-wait-ms`, as flags de limpeza nem a troca de autenticação, então foi substituída pelo texto atual com 48 folhas
 - O `cargo clippy --lib --no-default-features -- -D warnings` volta a passar: Um `needless_return` em `src/cli/dispatch.rs` foi removido
 - Documentos que ensinavam o comportamento errado foram corrigidos depois de medir o binário: O domínio do ACME é `--domain <DOMAIN>` e nunca posicional, então `tls acme issue example.com` sai 2
-- O `vps export` redigido emite `password` vazio e null nos outros segredos: A máscara de três asteriscos aparece só em `vps list` e `vps show`
+- O `vps export` sem segredos emite `password` vazio e null nos outros segredos: A máscara de três asteriscos aparece só em `vps list` e `vps show`
 - Os resultados de `health-check --all` carregam `status` com `ok` ou `error`, então o filtro é `--filter status!=ok`
 - Outras afirmações corrigidas: o `rustls` é permitido de propósito na lista de release, o macOS arm64 não é coberto por nenhum gate, e os textos sobre parse só do stdout, `--count-only` em lote, o formato do `exec --step`, `--no-input` com `--*-stdin` e o alcance do `--disable-sudo` agora batem com o binário
 - Comentários de código que descreviam uma máscara no export foram corrigidos
@@ -648,7 +956,7 @@
 - `SFTP_PERM_MASK_UNTRUSTED` (`0o0777`) vale na entrada, no download, onde o modo vem do servidor
 - Doze linhas em dez arquivos nomeavam a primeira como se fosse a única máscara, e `docs/MIGRATION` anunciava A3 quinze linhas acima contradizendo-a: o leitor conclui que a correção não existe
 - O novo `permission_mask_claims_are_directional` varre `docs/` e reprova qualquer arquivo que cite `0o7777` sem a constante de entrada, então a classe não pode reincidir, e não só esta instância
-- Esse gate de máscara nasceu varrendo só `docs/`: o diretório que eu estava editando, e ficou verde enquanto a afirmação idêntica seguia incorreta em `llms.txt`, `llms.pt-BR.txt`, `llms-full.txt` e nos dois `SKILL.md`
+- Esse gate de máscara nasceu varrendo só `docs/`: o diretório que estava em edição, e ficou verde enquanto a afirmação idêntica seguia incorreta em `llms.txt`, `llms.pt-BR.txt`, `llms-full.txt` e nos dois `SKILL.md`
 - Um gate escrito para pegar alvo errado foi ele mesmo escopado ao diff do autor, e não à afirmação
 - Ampliá-lo para uma lista escrita à mão de quatro diretórios então perdeu `docs/schemas/README.md`, porque `read_dir` não recursa: lista de lugares onde olhar é, ela mesma, coisa que fica atrás do disco
 - A varredura agora é recursiva a partir da raiz sobre `.md` e `.txt`, pulando `target/` e `.git`, então documento criado em subdiretório novo entra sem ninguém lembrar de cadastrá-lo
@@ -1151,7 +1459,7 @@
 
 ### Alterado
 - O1–O6 + processo (obrigatório): `--fail-fast`
-- Tags de host
+- Tags de host, com `--tags` e `vps --tag`
 - Multi-cmd `--step` na mesma sessão
 - SCP `--scp-file-concurrency`
 - Arc de options no fan-out
@@ -1219,8 +1527,8 @@
 - Forwards de accept do tunnel usam o mesmo gate
 - Seleção seletiva `--hosts a,b,c`: mesmo fan-out e JSON batch que `--all` (mesmo com um nome)
 - Unificado via `HostSelection` + `resolve_host_jobs`
-- SCP multi-arquivo (single-host, G-PAR-47): uma sessão SSH e transfers seriais (auth uma vez)
-- SCP multi-host × multi-arquivo (G-PAR-48): `scp upload --all f1 f2 … REMOTE_DIR`, bound por sessão host
+- SCP multi-arquivo (single-host, G-PAR-47): `scp upload VPS f1 f2 … REMOTE_DIR` e o download simétrico, uma sessão SSH e transfers seriais (auth uma vez)
+- SCP multi-host × multi-arquivo (G-PAR-48): `scp upload --all f1 f2 … REMOTE_DIR` ou `--hosts a,b`, bound por sessão host
 - Arquivos seriais na sessão
 - O download grava sob `LOCAL_DIR/<host>/`
 - TOFU flock (G-PAR-49): mutações de `known_hosts` com lock exclusivo + reload-merge
@@ -1277,13 +1585,13 @@
 ## [0.5.0] - 2026-07-15
 
 ### Corrigido
-- CRÍTICO: `secrets init --force` reencripta hosts existentes e grava `secrets.key.bak` (GAP-AUD-SEC-001)
+- CRÍTICO: `secrets init --force` agora recifra os segredos dos hosts existentes com a chave primária nova e grava `secrets.key.bak` (GAP-AUD-SEC-001)
 - Doctor `permissions` em inglês (`"missing"`)
 - Mensagens técnicas, help clap e identificadores residualmente em EN
 - Nomes de VPS com whitespace interno rejeitados (GAP-AUD-VAL-001)
 
 ### Alterado
-- Semver 0.5.0 por renomeações de API em inglês
+- Semver 0.5.0: identificadores públicos da biblioteca renomeados para inglês (`generate_completions`, `plaintext_allowed`, `ENC_PREFIX`, `verify_tofu`, etc.)
 - Wire TOML ainda usava chaves PT via `serde(rename)` nesta release (supersedido em 0.5.1 por serialize EN + dual-read EN/PT, schema v3)
 - `secrets init` / `reencrypt` via `Message` i18n
 
@@ -1485,7 +1793,7 @@
 
 ### Alterado
 - Versão 0.3.6 → 0.3.7
-- Quebra de contrato (agentes): senhas longas não expõem 12+4
+- Quebra de contrato (agentes): senhas longas não mostram mais 12+4 caracteres (sempre três asteriscos)
 - Exit remoto ≠0 vira processo `1` com `remote_exit_code` no envelope
 - `SSH_CLI_FORCE_TEXT=1` força formato texto
 
@@ -1524,8 +1832,8 @@
 - Matriz de paridade do gaps.md atualizada
 
 ### Adicionado
-- Overrides `--key-passphrase` em exec/sudo-exec/su-exec
-- JSON automático fora de TTY
+- Overrides `--key-passphrase` e `--key-passphrase-stdin` em exec/sudo-exec/su-exec
+- JSON automático quando o stdout não é TTY (a menos que `--output-format` esteja definido)
 - Doctor com `secrets_at_rest` / `secrets_key_source`
 - Testes `tests/gaps_v035_integration.rs`
 
@@ -1577,21 +1885,22 @@
 ## [0.2.1] - 2026-04-16
 
 ### Corrigido
-- Pin `elliptic-curve = "=0.14.0-rc.30"` para corrigir falha de `cargo install ssh-cli`
+- Pin `elliptic-curve = "=0.14.0-rc.30"` para corrigir falha de `cargo install ssh-cli` causada pela `elliptic-curve` 0.14.0-rc.31+, incompatível, resolvida para a `p256/p384/p521` 0.14.0-rc.8
 
 
 ## [0.2.0] - 2026-04-15
 
 ### Adicionado
 - Fix de piping de senha sudo-exec com `printf '%s\n'`
-- Overrides de runtime em exec/sudo-exec/scp/tunnel
-- Aliases camelCase para LLMs
+- Overrides de runtime: flags `--password`, `--sudo-password` e `--timeout` em exec/sudo-exec/scp/tunnel
+- Aliases camelCase para LLMs (`--sudoPassword`, `--suPassword`)
 
 
 ## [0.1.0] - 2026-04-14
 - Release inicial
 
-[Unreleased]: https://github.com/danilo-aguiar-br/ssh-cli/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/danilo-aguiar-br/ssh-cli/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/danilo-aguiar-br/ssh-cli/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/danilo-aguiar-br/ssh-cli/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/danilo-aguiar-br/ssh-cli/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/danilo-aguiar-br/ssh-cli/compare/v0.5.3...v0.5.4

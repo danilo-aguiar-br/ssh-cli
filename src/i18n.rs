@@ -34,6 +34,7 @@ mod en;
 mod error_text;
 mod pt;
 
+pub(crate) use error_text::{host_error_text, host_phrase};
 pub use error_text::{localized_error_text, localized_unexpected_text};
 
 /// Text direction for terminal rendering (LTR MVP; RTL reserved for `i18n-rtl`).
@@ -144,6 +145,13 @@ pub enum Message {
         /// Name of the added VPS.
         name: String,
     },
+    /// VPS added, and the primary key was created on the way.
+    VpsAddedWithNewKey {
+        /// Name of the added VPS.
+        name: String,
+        /// File that holds the new key.
+        key_file: String,
+    },
     /// VPS successfully removed from the registry.
     VpsRemoved {
         /// Name of the removed VPS.
@@ -202,6 +210,11 @@ pub enum Message {
         /// Underlying failure detail.
         detail: String,
     },
+    /// Operation stopped by SIGINT, SIGTERM or SIGHUP.
+    ///
+    /// Text mode only: the JSON envelope and the JSON batch rows keep the English
+    /// `crate::constants::OPERATION_CANCELLED_MSG`.
+    ErrorCancelled,
     /// Requested file was not found.
     ErrorFileNotFound {
         /// Path that was not found.
@@ -212,10 +225,58 @@ pub enum Message {
         /// Service name (for example `keyring`).
         service: String,
     },
+    /// An upload failed after the server opened its file.
+    ErrorUploadUnfinished {
+        /// The failure itself, already in the language of the user.
+        detail: String,
+    },
+    /// The OS keyring did not answer, so the primary key may still be in it.
+    ErrorKeyringUnavailable {
+        /// Where `secrets.key` of this profile belongs.
+        key_file: String,
+    },
     /// The program itself failed in a way retrying cannot fix.
     ErrorSoftware {
         /// Failing operation name (for example `rng`).
         op: String,
+    },
+    /// The server refused the operation.
+    ErrorRemoteRefused {
+        /// What was refused, in the words of the server when it gave any.
+        detail: String,
+    },
+    /// The remote command ended without an exit status.
+    ErrorExitStatusMissing,
+    /// A local file, socket or stream operation failed.
+    ErrorIo {
+        /// Underlying failure detail (English, from the system).
+        detail: String,
+    },
+    /// TLS handshake, certificate or ACME failure.
+    ErrorTls {
+        /// Underlying failure detail.
+        detail: String,
+    },
+    /// Encryption, decryption or key-material failure.
+    ErrorCrypto {
+        /// Failing operation name (for example `decrypt`).
+        op: String,
+    },
+    /// An SSH channel could not be opened or stopped working.
+    ErrorChannel {
+        /// Underlying failure detail.
+        detail: String,
+    },
+    /// Elevation is disabled for the host.
+    ErrorSudoDisabled,
+    /// `su-exec` has no password to use.
+    ErrorSuPasswordMissing,
+    /// The command is longer than the host allows.
+    ErrorCommandTooLong {
+        /// Configured limit, in characters.
+        max: usize,
+        /// Command length, in characters.
+        len: usize,
     },
     /// A multi-host fan-out succeeded only in part.
     ErrorPartialFailure {
@@ -243,6 +304,27 @@ pub enum Message {
         /// Underlying failure detail (English, from the `anyhow` chain).
         detail: String,
     },
+    /// Word printed before every warning line on stderr.
+    WarningPrefix,
+    /// A secret was typed in argv, where process lists show it.
+    PasswordOnArgvWarning,
+    /// `--timeout` is so short that the caller probably meant seconds.
+    TimeoutLooksLikeSeconds {
+        /// Value received, in milliseconds.
+        timeout: u64,
+    },
+    /// The end of the remote command was never confirmed after a timeout, a signal or
+    /// a lost session. Text mode only: the JSON envelope carries a field instead.
+    RemoteMayStillRun,
+    /// Part of the work may have taken effect before the failure. Text mode only: the JSON
+    /// envelope says it in `retryable` and `suggestion`.
+    WorkMayBeDone,
+    /// The run stopped before this host of the fleet. Text mode only.
+    HostNotAttempted,
+    /// The steps after the one that failed did not run. Text mode only.
+    HostStepsNotRun,
+    /// Bytes of the remote output were not valid UTF-8 and were replaced in the text.
+    OutputNotUtf8,
     /// VPS record edited successfully.
     VpsEdited {
         /// VPS name.
@@ -326,6 +408,11 @@ pub enum Message {
         bytes: u64,
         /// Duration in milliseconds.
         ms: u64,
+    },
+    /// Entries that a recursive copy left out.
+    TransferSkipped {
+        /// Number of entries.
+        count: u64,
     },
     /// SFTP filesystem operation completed on a single path (A4).
     ///

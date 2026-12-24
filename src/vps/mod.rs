@@ -25,7 +25,11 @@ mod exec_ops;
 mod health;
 /// Inventory import/export (SRP extract — G-COMP-03).
 mod import_export;
+/// Replacement of the primary key (`secrets init --force`).
+mod key_rotation;
 pub mod model;
+/// Files of the profile that no export or download may replace.
+mod profile_files;
 /// Secrets primary-key commands (SRP extract — G-COMP-07).
 mod secrets_cmd;
 /// Multi-host selection resolution (SRP extract — G-COMP-01).
@@ -48,6 +52,7 @@ pub use exec_ops::{
 };
 pub use health::{run_health_check, HealthCheckRequest, HostHealthResult};
 pub use import_export::parse_import_payload;
+pub(crate) use profile_files::refuse_profile_destination;
 pub use secrets_cmd::run_secrets_command;
 pub use selection::{dedupe_host_names, resolve_host_jobs, HostSelection};
 
@@ -60,7 +65,7 @@ use model::{effective_limit, VpsRecord};
 use secrecy::SecretString;
 use std::path::{Path, PathBuf};
 
-/// JSON efetivo a partir de flag local e format global (IO-001/002).
+/// Effective JSON choice from the local flag and the global format (IO-001/002).
 #[must_use]
 pub fn use_json(json_local: bool, format: OutputFormat) -> bool {
     json_local || format == OutputFormat::Json
@@ -89,8 +94,9 @@ const _: () = assert!(MAX_SECRET_STDIN_BYTES <= 1024 * 1024);
 /// on the two commands most likely to be scripted unattended.
 ///
 /// # Errors
-/// [`SshCliError::InvalidArgument`] when `--no-input` is in effect, or when the
-/// payload exceeds [`MAX_SECRET_STDIN_BYTES`].
+/// [`SshCliError::InvalidArgument`] when `--no-input` is in effect, when the payload
+/// exceeds [`MAX_SECRET_STDIN_BYTES`] or when it is empty;
+/// [`SshCliError::Cancelled`] when a signal arrives first.
 pub fn read_secret_stdin() -> SshCliResult<SecretString> {
     if crate::cli::is_no_input() {
         return Err(SshCliError::InvalidArgument(
@@ -99,18 +105,80 @@ pub fn read_secret_stdin() -> SshCliResult<SecretString> {
                 .to_string(),
         ));
     }
-    use std::io::Read;
-    use zeroize::Zeroizing;
-    let mut limited = std::io::stdin().take(MAX_SECRET_STDIN_BYTES + 1);
-    let mut buf = Zeroizing::new(String::new());
-    limited.read_to_string(&mut buf)?;
+    let buf = read_or_cancel("stdin_reader", read_stdin_capped)??;
     if buf.len() as u64 > MAX_SECRET_STDIN_BYTES {
         return Err(SshCliError::InvalidArgument(format!(
             "stdin secret exceeds max size of {MAX_SECRET_STDIN_BYTES} bytes"
         )));
     }
     let trimmed = buf.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(SshCliError::InvalidArgument(
+            "the secret read from stdin is empty".to_string(),
+        ));
+    }
     Ok(SecretString::from(trimmed.to_owned()))
+}
+
+/// Runs a read that can block without end, as on a FIFO nobody writes to.
+///
+/// It runs on its own thread: Ctrl+C and SIGTERM only raise a flag here, and a blocked
+/// read never looks at it. A thread left behind ends with the process.
+///
+/// # Errors
+/// [`SshCliError::Cancelled`] when a signal arrives first, and an error when the thread
+/// does not start or panics. The result of `read` itself comes back untouched.
+fn read_or_cancel<T: Send + 'static>(
+    name: &'static str,
+    read: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> SshCliResult<std::io::Result<T>> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+    let (sender, receiver) = sync_channel(1);
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            // The receiver is gone after a signal, and then nobody needs the answer.
+            let _ = sender.send(read());
+        })?;
+    let poll = std::time::Duration::from_millis(crate::constants::FAN_OUT_SIGNAL_POLL_INTERVAL_MS);
+    loop {
+        if crate::signals::should_stop() {
+            return Err(SshCliError::Cancelled);
+        }
+        match receiver.recv_timeout(poll) {
+            Ok(result) => return Ok(result),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(SshCliError::software(name)),
+        }
+    }
+}
+
+/// Reads stdin up to one byte past the cap, so the caller can tell that it was exceeded.
+fn read_stdin_capped() -> std::io::Result<zeroize::Zeroizing<String>> {
+    use std::io::Read;
+    let mut buf = zeroize::Zeroizing::new(String::new());
+    std::io::stdin()
+        .take(MAX_SECRET_STDIN_BYTES + 1)
+        .read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+/// Refuses more than one `--*-stdin` flag: the first read would take all the input.
+///
+/// Call it before the first [`read_secret_stdin`] with one entry per flag.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] when two or more flags are set.
+pub fn ensure_single_stdin_secret(flags: &[bool]) -> SshCliResult<()> {
+    if flags.iter().filter(|set| **set).count() > 1 {
+        return Err(SshCliError::InvalidArgument(
+            "only one --*-stdin per one-shot invocation (stdin is drained once); \
+             use vps edit for the remaining secrets"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Per-invocation credential overrides applied on top of a stored `VpsRecord`.
@@ -148,6 +216,11 @@ pub(crate) struct AuthOverrides {
 }
 
 /// Applies runtime overrides onto a cloned `VpsRecord`.
+///
+/// A method asked for on the command line replaces the stored ones. Kept as a fallback, a
+/// stored password would answer for a refused `--key`, and the caller would believe that
+/// the key works. Two methods asked for together are both kept. A passphrase alone still
+/// unlocks the stored key.
 pub(crate) fn apply_overrides(vps: &mut VpsRecord, overrides: AuthOverrides) {
     use crate::domain::KeyPath;
     let AuthOverrides {
@@ -160,6 +233,23 @@ pub(crate) fn apply_overrides(vps: &mut VpsRecord, overrides: AuthOverrides) {
         use_agent,
         agent_socket,
     } = overrides;
+    let use_agent = use_agent || agent_socket.is_some();
+    if password.is_some() || key_path.is_some() || use_agent {
+        if password.is_none() {
+            vps.password = SecretString::from(String::new());
+        }
+        // The stored passphrase belongs to the stored key, not to another one.
+        let same_key =
+            key_path.as_deref().map(Path::new) == vps.key_path.as_ref().map(KeyPath::as_path);
+        if !same_key {
+            vps.key_path = None;
+            vps.key_passphrase = None;
+        }
+        if !use_agent {
+            vps.use_agent = false;
+            vps.agent_socket = None;
+        }
+    }
     if let Some(pwd) = password {
         vps.password = pwd;
     }
@@ -186,7 +276,6 @@ pub(crate) fn apply_overrides(vps: &mut VpsRecord, overrides: AuthOverrides) {
     }
     if let Some(sock) = agent_socket {
         vps.agent_socket = Some(sock);
-        vps.use_agent = true;
     }
 }
 
@@ -283,13 +372,14 @@ pub fn build_connection_config(
             .tls_client_key
             .as_ref()
             .map(|p| std::path::PathBuf::from(p.as_str()));
-        match crate::tls::TlsConnectOptions::try_new(sni, client_cert, client_key) {
-            Ok(o) => Some(o),
-            Err(e) => {
-                tracing::warn!(err = %e, "invalid TLS options on VPS record; plain SSH");
-                None
-            }
-        }
+        // Passed on as stored: the TLS dialer refuses what is not valid. Dropping the
+        // options here would connect without TLS to a host that asks for it.
+        Some(crate::tls::TlsConnectOptions {
+            sni: sni.trim().to_owned(),
+            client_cert,
+            client_key,
+            root_ca: vps.tls_ca.as_ref().map(std::path::PathBuf::from),
+        })
     } else {
         None
     };

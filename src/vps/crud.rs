@@ -11,12 +11,21 @@ use super::import_export::{run_export, run_import};
 use super::model::{self, VpsRecord};
 use super::secrets_cmd::take_auto_key_meta;
 use super::selection::HostSelection;
-use super::{read_secret_stdin, use_json};
+use super::{ensure_single_stdin_secret, read_secret_stdin, use_json};
 use crate::cli::{OutputFormat, VpsAction};
 use crate::errors::SshCliError;
 use anyhow::Result;
 use secrecy::SecretString;
 use std::path::PathBuf;
+
+/// Path of a flag as the text the registry stores.
+fn owned_utf8(
+    path: Option<PathBuf>,
+    field: &'static str,
+) -> Result<Option<String>, crate::domain::DomainError> {
+    path.map(|p| crate::domain::utf8_path(&p, field).map(str::to_owned))
+        .transpose()
+}
 
 /// Dispatcher dos subcomandos `vps`.
 ///
@@ -57,6 +66,7 @@ pub async fn run_vps_command(
             tls_sni,
             tls_client_cert,
             tls_client_key,
+            tls_ca,
             check,
         } => {
             // GAP-SSH-VAL-001: validate na fronteira de escrita.
@@ -73,18 +83,16 @@ pub async fn run_vps_command(
             // `--sudo-password-stdin --su-password-stdin` through: the first read
             // consumed stdin and the second silently produced an empty secret.
             // Counting is the invariant; enumerating pairs is not.
-            let stdin_secrets = usize::from(password_stdin)
-                + usize::from(key_passphrase_stdin)
-                + usize::from(sudo_password_stdin)
-                + usize::from(su_password_stdin);
-            if stdin_secrets > 1 {
-                return Err(SshCliError::InvalidArgument(
-                    "only one --*-stdin per one-shot invocation (stdin is drained once); \
-                     use vps edit for the remaining secrets"
-                        .into(),
-                )
-                .into());
-            }
+            ensure_single_stdin_secret(&[
+                password_stdin,
+                key_passphrase_stdin,
+                sudo_password_stdin,
+                su_password_stdin,
+            ])?;
+            let key = owned_utf8(key, "key_path")?;
+            let agent_socket = owned_utf8(agent_socket, "agent_socket")?;
+            let tls_client_cert = owned_utf8(tls_client_cert, "tls_client_cert")?;
+            let tls_client_key = owned_utf8(tls_client_key, "tls_client_key")?;
             let password = if password_stdin {
                 read_secret_stdin()?
             } else {
@@ -105,10 +113,12 @@ pub async fn run_vps_command(
             } else {
                 su_password.map(SecretString::from)
             };
-            let key = key.map(|p| p.to_string_lossy().into_owned());
             if let Some(ref k) = key {
                 validate_key_path_exists(k)?;
             }
+            let tls_ca = tls_ca
+                .map(|p| crate::vps::edit::checked_tls_ca(&p))
+                .transpose()?;
             // legacy max_chars → command if max_command was not set explicitly
             // (clap already parses `none`/`0`/decimal via parse_cli_char_limit)
             let max_cmd = max_command_chars
@@ -117,8 +127,8 @@ pub async fn run_vps_command(
             let max_out = max_output_chars.unwrap_or(model::DEFAULT_MAX_OUTPUT_CHARS);
             // GAP-AUD-009: timeout is milliseconds; warn agents that use "5" meaning seconds.
             if timeout > 0 && timeout < 1000 {
-                crate::output::print_warning_fmt(format_args!(
-                    "--timeout {timeout} is only {timeout}ms (< 1s); did you mean seconds? Use e.g. --timeout 5000 for 5s"
+                crate::output::print_warning(&crate::i18n::t(
+                    crate::i18n::Message::TimeoutLooksLikeSeconds { timeout },
                 ));
             }
             let mut record = VpsRecord::try_new(
@@ -138,12 +148,13 @@ pub async fn run_vps_command(
             )
             .map_err(SshCliError::InvalidArgument)?;
             // G-E2E-19: registry auth triplo (password | key | agent).
-            if use_agent {
-                record.use_agent = true;
-                record.password = SecretString::from(String::new());
-                record.key_path = None;
+            // A socket only makes sense for the agent, so it asks for the agent by itself.
+            // Another method next to it is refused by the validation below.
+            record.use_agent = use_agent || agent_socket.is_some();
+            record.agent_socket = agent_socket;
+            if record.use_agent {
+                // Nothing would ever read it.
                 record.key_passphrase = None;
-                record.agent_socket = agent_socket.map(|p| p.to_string_lossy().into_owned());
             }
             // G-O2: tags for fleet selection (dedupe preserve order).
             let tag_list = crate::vps::selection::dedupe_host_names(tags);
@@ -152,24 +163,11 @@ pub async fn run_vps_command(
                 .map_err(SshCliError::from)?;
             record.tls = tls;
             record.tls_sni = tls_sni;
-            record.tls_client_cert = tls_client_cert.map(|p| p.to_string_lossy().into_owned());
-            record.tls_client_key = tls_client_key.map(|p| p.to_string_lossy().into_owned());
-            if record.tls {
-                // Validate options early (SNI empty / partial mTLS).
-                let sni = record
-                    .tls_sni
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(record.host.as_str());
-                let _ = crate::tls::TlsConnectOptions::try_new(
-                    sni,
-                    record
-                        .tls_client_cert
-                        .as_ref()
-                        .map(std::path::PathBuf::from),
-                    record.tls_client_key.as_ref().map(std::path::PathBuf::from),
-                )?;
-            }
+            record.tls_client_cert = tls_client_cert;
+            record.tls_client_key = tls_client_key;
+            record.tls_ca = tls_ca;
+            // Validate options early (SNI empty / partial mTLS).
+            crate::vps::edit::validate_tls(&record)?;
             // GAP-SSH-VAL-002 / VAL-003: full domain validation on the write-path.
             record.validate().map_err(SshCliError::from)?;
             // Read-modify-write under one lock: a concurrent `vps add` that loaded the
@@ -195,21 +193,20 @@ pub async fn run_vps_command(
             } else {
                 data["secrets_key_auto_created"] = serde_json::Value::Bool(false);
             }
-            let msg = if let Some(ref meta) = auto_key {
-                format!(
-                    "{}; primary-key auto-created at {}",
-                    crate::i18n::t(crate::i18n::Message::VpsAdded {
-                        name: name_key.clone(),
-                    }),
-                    meta.key_file
-                )
-            } else {
-                crate::i18n::t(crate::i18n::Message::VpsAdded {
-                    name: name_key.clone(),
-                })
-            };
-            crate::output::emit_success("vps-added", data, &msg, format == OutputFormat::Json)?;
+            let msg = crate::i18n::t(match auto_key {
+                Some(meta) => crate::i18n::Message::VpsAddedWithNewKey {
+                    name: name_key,
+                    key_file: meta.key_file,
+                },
+                None => crate::i18n::Message::VpsAdded { name: name_key },
+            });
             if check {
+                // The check runs first: `ok: true` before its error would say that all went
+                // well. The host is saved already, so repeating the command cannot work.
+                crate::json_wire::set_resolved_target(&crate::json_wire::ExecTarget::new(
+                    name.as_str().to_owned(),
+                    crate::json_wire::TargetSource::Argv,
+                ));
                 run_health_check(crate::vps::HealthCheckRequest {
                     selection: HostSelection::Single(name.clone()),
                     config_override,
@@ -219,13 +216,22 @@ pub async fn run_vps_command(
                     timeout_override: None,
                     key_override: None,
                     key_passphrase_override: None,
+                    use_agent: false,
+                    agent_socket: None,
                     replace_host_key: false,
                     // `vps add --check` probes the host the caller just registered,
                     // so the name came from this invocation's argv.
                     host_source: crate::json_wire::TargetSource::Argv,
                 })
-                .await?;
+                .await
+                .inspect_err(|_| {
+                    crate::json_wire::set_remote_work_done();
+                    if format != OutputFormat::Json {
+                        crate::output::print_warning(&msg);
+                    }
+                })?;
             }
+            crate::output::emit_success("vps-added", data, &msg, format == OutputFormat::Json)?;
         }
         VpsAction::List { json, tags } => {
             let file = load(&path)?;
@@ -317,6 +323,7 @@ pub async fn run_vps_command(
             tls_sni,
             tls_client_cert,
             tls_client_key,
+            tls_ca,
             tags,
             clear_tags,
             no_key,
@@ -326,6 +333,7 @@ pub async fn run_vps_command(
             no_tls_sni,
             no_tls_client_cert,
             no_tls_client_key,
+            no_tls_ca,
         } => {
             // `max_chars` is the legacy maxChars alias and feeds the same field;
             // collapsing it here keeps the precedence rule in one place.
@@ -357,6 +365,7 @@ pub async fn run_vps_command(
                     tls_sni,
                     tls_client_cert,
                     tls_client_key,
+                    tls_ca,
                     tags,
                     clear_tags,
                     no_key,
@@ -366,6 +375,7 @@ pub async fn run_vps_command(
                     no_tls_sni,
                     no_tls_client_cert,
                     no_tls_client_key,
+                    no_tls_ca,
                 },
                 &path,
                 format,

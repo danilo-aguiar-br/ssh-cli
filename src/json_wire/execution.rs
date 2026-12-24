@@ -3,13 +3,20 @@
 #![forbid(unsafe_code)]
 //! Typed JSON DTOs for one-shot SSH operation results.
 
+use crate::scp::HostScpResult;
 use crate::ssh::ExecutionOutput;
+use crate::vps::{HostExecResult, HostHealthResult};
 use serde::{Deserialize, Serialize};
 
 // `TargetSource`, `ExecTarget` and the process-wide resolved-target slot live in
 // `json_wire/exec_target.rs`. They are re-exported from `json_wire` so call sites
 // are unaffected by the split.
 use super::exec_target::{ExecTarget, TargetEcho, TargetSource};
+
+/// Encodes the original bytes of a stream whose text form lost some of them.
+fn raw_to_base64(raw: Option<&[u8]>) -> Option<String> {
+    raw.map(|bytes| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
+}
 
 /// `exec` / `sudo-exec` / `su-exec` JSON stdout.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,11 +34,17 @@ pub struct ExecutionJson {
     pub stdout: String,
     /// Captured remote stderr.
     pub stderr: String,
+    /// Original stdout bytes (standard base64), only when `stdout` lost some of them.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stdout_base64: Option<String>,
+    /// Original stderr bytes (standard base64), only when `stderr` lost some of them.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stderr_base64: Option<String>,
     /// Remote exit code when available.
     pub exit_code: Option<i32>,
-    /// Whether stdout was truncated by `max_output_chars`.
+    /// Whether some stdout is missing: over `max_output_chars`, or cut by the deadline.
     pub truncated_stdout: bool,
-    /// Whether stderr was truncated by `max_output_chars`.
+    /// Whether some stderr is missing, under the same rule.
     pub truncated_stderr: bool,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
@@ -51,6 +64,8 @@ impl ExecutionJson {
             active_fallback: target.source.is_ambient(),
             stdout: o.stdout.clone(),
             stderr: o.stderr.clone(),
+            stdout_base64: raw_to_base64(o.stdout_raw.as_deref()),
+            stderr_base64: raw_to_base64(o.stderr_raw.as_deref()),
             exit_code: o.exit_code,
             truncated_stdout: o.truncated_stdout,
             truncated_stderr: o.truncated_stderr,
@@ -102,6 +117,25 @@ pub struct HealthHostJson {
     /// Error detail when status is error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable code of the failure; absent on success.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error_code: Option<String>,
+    /// Whether repeating only this host may succeed; absent on success.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub retryable: Option<bool>,
+}
+
+impl From<&HostHealthResult> for HealthHostJson {
+    fn from(h: &HostHealthResult) -> Self {
+        Self {
+            name: h.name.clone(),
+            status: if h.ok { "ok" } else { "error" }.to_owned(),
+            latency_ms: h.latency_ms,
+            error: h.error.clone(),
+            error_code: h.verdict.map(|v| v.error_code.to_owned()),
+            retryable: h.verdict.map(|v| v.retryable),
+        }
+    }
 }
 
 /// `health-check --all --json` batch envelope.
@@ -131,11 +165,53 @@ pub struct ExecHostJson {
     pub stdout: String,
     /// Captured stderr.
     pub stderr: String,
+    /// Original stdout bytes (standard base64), only when `stdout` lost some of them.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stdout_base64: Option<String>,
+    /// Original stderr bytes (standard base64), only when `stderr` lost some of them.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stderr_base64: Option<String>,
+    /// `Some(true)` when some stdout is missing, else absent.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub truncated_stdout: Option<bool>,
+    /// `Some(true)` when some stderr is missing, else absent.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub truncated_stderr: Option<bool>,
     /// Duration in milliseconds.
     pub duration_ms: u64,
     /// Error summary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable code of the failure; absent on success.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error_code: Option<String>,
+    /// Whether repeating only this host may succeed; absent on success.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub retryable: Option<bool>,
+    /// `Some(true)` when the end of the remote command was never confirmed, else absent.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub remote_process_may_be_running: Option<bool>,
+}
+
+impl From<&HostExecResult> for ExecHostJson {
+    fn from(h: &HostExecResult) -> Self {
+        Self {
+            name: h.name.clone(),
+            ok: h.ok,
+            exit_code: h.exit_code,
+            stdout: h.stdout.clone(),
+            stderr: h.stderr.clone(),
+            stdout_base64: raw_to_base64(h.stdout_raw.as_deref()),
+            stderr_base64: raw_to_base64(h.stderr_raw.as_deref()),
+            truncated_stdout: h.truncated_stdout.then_some(true),
+            truncated_stderr: h.truncated_stderr.then_some(true),
+            duration_ms: h.duration_ms,
+            error: h.error.clone(),
+            error_code: h.verdict.map(|v| v.error_code.to_owned()),
+            retryable: h.verdict.map(|v| v.retryable),
+            remote_process_may_be_running: h.remote_process_may_be_running.then_some(true),
+        }
+    }
 }
 
 /// Multi-host exec batch envelope.
@@ -170,6 +246,31 @@ pub struct ScpHostJson {
     /// Error detail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable code of the failure; absent on success.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error_code: Option<String>,
+    /// Whether repeating only this host may succeed; absent on success.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub retryable: Option<bool>,
+    /// Entries left out of an sftp copy: links, FIFOs and devices. Absent for scp.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub skipped: Option<u64>,
+}
+
+impl From<&HostScpResult> for ScpHostJson {
+    fn from(h: &HostScpResult) -> Self {
+        Self {
+            name: h.name.clone(),
+            ok: h.ok,
+            bytes: h.bytes,
+            duration_ms: h.duration_ms,
+            local: h.local.clone(),
+            error: h.error.clone(),
+            error_code: h.verdict.map(|v| v.error_code.to_owned()),
+            retryable: h.verdict.map(|v| v.retryable),
+            skipped: None,
+        }
+    }
 }
 
 /// Multi-host SCP batch envelope.
@@ -286,6 +387,9 @@ pub struct SftpTransferJson {
     /// Whether the transfer was recursive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recursive: bool,
+    /// Entries left out of the copy: links, FIFOs and devices.
+    #[serde(default)]
+    pub skipped: u64,
 }
 
 /// One entry in `sftp ls --json`.
@@ -424,10 +528,12 @@ fn default_tunnel_mode() -> String {
 pub enum TunnelCloseReason {
     /// The `--timeout-ms` deadline elapsed after a successful bind (exit 0).
     Deadline,
-    /// SIGINT / SIGTERM arrived.
+    /// SIGINT, SIGTERM or SIGHUP arrived.
     Signal,
     /// The accept loop hit a fatal error and stopped early.
     AcceptError,
+    /// The SSH connection behind the tunnel was lost.
+    SessionClosed,
 }
 
 /// `tunnel --json` shutdown event.
@@ -440,7 +546,7 @@ pub enum TunnelCloseReason {
 /// seconds into a five-minute deadline. Those are now distinguishable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TunnelClosedJson {
-    /// `true` when the tunnel served its full lifetime.
+    /// `false` when a fatal accept error or a lost connection cut the tunnel short.
     pub ok: bool,
     /// Discriminator: `"tunnel_closed"`.
     pub event: String,
@@ -452,12 +558,17 @@ pub struct TunnelClosedJson {
     pub bind: String,
     /// Local listen port that was served.
     pub local_port: u16,
-    /// Connections accepted and forwarded during the tunnel's lifetime.
+    /// Connections handed to a forward during the tunnel's lifetime.
     ///
     /// G-TUN-R11: answers the most basic diagnostic question — did anything ever
     /// connect? A tunnel that bound correctly but was never used produced output
     /// identical to one that served five hundred connections.
     pub forwards_served: u64,
+    /// Those of `forwards_served` that never reached the destination.
+    ///
+    /// One that broke after it was joined is not counted.
+    #[serde(default)]
+    pub forwards_failed: u64,
     /// Times a new connection had to wait for a concurrency permit.
     ///
     /// G-TUN-R12: saturation was previously invisible, so the symptom was rising

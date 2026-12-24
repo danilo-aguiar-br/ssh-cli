@@ -259,10 +259,8 @@ pub(crate) fn build_exec_options(c: ExecCommonArgs) -> Result<crate::vps::ExecOp
         disable_sudo,
         target_source,
     } = c;
-    let key = auth.key_path_string();
-    let password = crate::cli::read_stdin_if(auth.password_stdin, auth.password.clone())?;
-    let key_passphrase =
-        crate::cli::read_stdin_if(auth.key_passphrase_stdin, auth.key_passphrase.clone())?;
+    let key = auth.key_path_string()?;
+    let (password, key_passphrase) = crate::cli::read_auth_secrets(&auth)?;
     let steps = crate::cli::parse_remote_steps(steps).map_err(SshCliError::InvalidArgument)?;
     let (sudo_password, su_password) = match elevation {
         Elevation::None => (None, None),
@@ -283,10 +281,7 @@ pub(crate) fn build_exec_options(c: ExecCommonArgs) -> Result<crate::vps::ExecOp
         steps,
         target_source,
         use_agent: auth.use_agent,
-        agent_socket: auth
-            .agent_socket
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
+        agent_socket: auth.agent_socket_string()?,
     })
 }
 

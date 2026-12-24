@@ -162,14 +162,20 @@ pub const SOCKS5_METHOD_NONE_ACCEPTABLE: u8 = 0xFF;
 /// Tokio runtime graceful shutdown budget after the one-shot command returns.
 pub const RUNTIME_SHUTDOWN_TIMEOUT_SECS: u64 = 2;
 
-/// Tunnel accept-loop cooperative signal poll interval.
-pub const TUNNEL_SIGNAL_POLL_INTERVAL_MS: u64 = 200;
-
 /// Grace period to drain in-flight tunnel forwards after stop.
 pub const TUNNEL_FORWARD_DRAIN_TIMEOUT_SECS: u64 = 2;
 
-/// Multi-host fan-out signal poll interval inside `map_bounded`.
+/// Signal poll interval of the multi-host fan-out (`map_bounded`), of the remote
+/// command capture loop and of the tunnel accept loops.
 pub const FAN_OUT_SIGNAL_POLL_INTERVAL_MS: u64 = 50;
+
+/// Time of each step of a remote abort (ms).
+///
+/// There are three steps at most: TERM, KILL, and a last KILL for a command whose end
+/// could not be shown. The session idle limit grows by all of them, so the connection
+/// outlives the command deadline long enough for the abort to run. The fleet waits
+/// this long for its hosts after a second stop signal.
+pub const REMOTE_ABORT_GRACE_MS: u64 = 2_000;
 
 // ── SSH transport / TCP dial (Rules Rust — rede) ────────────────────────────
 
@@ -193,6 +199,12 @@ pub const SSH_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
 
 /// Maximum SSH packet size (32 KiB — RFC 4253 common default).
 pub const SSH_MAX_PACKET_SIZE: u32 = 32 * 1024;
+
+/// Messages `russh` queues per channel before it stops reading the socket.
+///
+/// Same value as the `russh` default. Named because it also bounds how many
+/// messages can already be waiting when a command deadline expires.
+pub const SSH_CHANNEL_BUFFER_SIZE: usize = 100;
 
 /// Rekey after this many seconds of session lifetime (RFC 4253 §9).
 pub const SSH_REKEY_TIME_SECS: u64 = 3600;
@@ -305,15 +317,16 @@ pub const CONFIG_LOCK_WAIT_MAX_MS: u64 = 300_000;
 /// Longest single sleep of the config lock wait between two checks of the stop
 /// signal (ms).
 ///
-/// Bounds how late a SIGINT/SIGTERM is noticed while the lock is contended.
+/// Bounds how late a stop signal is noticed while the lock is contended.
 pub const LOCK_WAIT_SLICE_MS: u64 = 100;
 
 // ── Error suggestions (agent-facing, wire text) ──────────────────────────────
 
 /// Remedy for [`crate::errors::SshCliError::Unavailable`] when the OS keyring is down.
 pub const SUGGESTION_UNAVAILABLE_KEYRING: &str =
-    "unlock or start the OS keyring, or fall back to XDG `secrets.key` \
-     (`--secrets-key-file`); the same argv succeeds once it answers (exit 69)";
+    "unlock or start the OS keyring and repeat the same argv; without one, drop \
+     `--use-keyring` and restore `secrets.key` (`secrets status --json` names its path in \
+     `key_file`) or pass `--secrets-key-file` (exit 69)";
 
 /// Remedy for [`crate::errors::SshCliError::Unavailable`] when the registry lock is held.
 pub const SUGGESTION_UNAVAILABLE_CONFIG_LOCK: &str =
@@ -324,6 +337,27 @@ pub const SUGGESTION_UNAVAILABLE_CONFIG_LOCK: &str =
 pub const SUGGESTION_VPS_NOT_FOUND: &str =
     "the host is not in the registry; if an earlier `vps rename` or `vps remove` may \
      have succeeded, run `vps list` before repeating";
+
+/// Remedy for a permanent [`crate::errors::SshCliError::Io`].
+pub const SUGGESTION_IO_PERMANENT: &str =
+    "check free space, permissions and the local path; do not retry unchanged";
+
+/// Remedy for [`crate::errors::SshCliError::RemoteRefused`].
+pub const SUGGESTION_REMOTE_REFUSED: &str =
+    "the server refused it; check the remote path, permissions, free space and the \
+     server configuration; do not retry unchanged";
+
+/// Remedy for [`crate::errors::SshCliError::ExitStatusMissing`].
+pub const SUGGESTION_EXIT_STATUS_MISSING: &str =
+    "the command may have run; check its effect on the server before repeating it";
+
+/// Remedy for [`crate::errors::SshCliError::PartialFailure`].
+pub const SUGGESTION_PARTIAL_FAILURE: &str =
+    "repeat only the rows with retryable true; the others need a fix first";
+
+/// Remedy when a failure came after remote work started, so its effect may be there.
+pub const SUGGESTION_REMOTE_WORK_DONE: &str =
+    "part of the remote work may have run; check its effect before repeating it";
 
 // ── At-rest crypto sizes (ChaCha20-Poly1305) ─────────────────────────────────
 
@@ -400,7 +434,7 @@ pub const SCP_DOWNLOAD_LOCAL_NOT_DIRECTORY_MSG: &str =
     "download local path must be a file path, not an existing directory";
 
 /// Abort raised when a signal arrives mid-transfer and the loop stops early.
-pub const OPERATION_CANCELLED_MSG: &str = "operation cancelled by user";
+pub const OPERATION_CANCELLED_MSG: &str = "operation cancelled by signal";
 
 // Compile-time invariants (const/static rules).
 // ── Host-name charset and untrusted-text escaping ───────────────────────────
@@ -447,7 +481,6 @@ const _: () = assert!(!ENV_HOME.is_empty());
 const _: () = assert!(DEFAULT_SSH_PORT > 0);
 const _: () = assert!(!DEFAULT_TUNNEL_BIND_ADDR.is_empty());
 const _: () = assert!(RUNTIME_SHUTDOWN_TIMEOUT_SECS > 0);
-const _: () = assert!(TUNNEL_SIGNAL_POLL_INTERVAL_MS > 0);
 const _: () = assert!(TUNNEL_FORWARD_DRAIN_TIMEOUT_SECS > 0);
 const _: () = assert!(REVERSE_FORWARD_QUEUE_DEPTH > 0);
 // 519 is the largest handshake RFC 1928 permits; a smaller cap would reject
@@ -455,12 +488,14 @@ const _: () = assert!(REVERSE_FORWARD_QUEUE_DEPTH > 0);
 const _: () = assert!(SOCKS5_HANDSHAKE_MAX_BYTES >= 519);
 const _: () = assert!(SOCKS5_VERSION == 0x05);
 const _: () = assert!(FAN_OUT_SIGNAL_POLL_INTERVAL_MS > 0);
+const _: () = assert!(REMOTE_ABORT_GRACE_MS > 0);
 const _: () = assert!(HAPPY_EYEBALLS_ATTEMPT_DELAY_MS > 0);
 const _: () = assert!(SSH_KEEPALIVE_INTERVAL_SECS > 0);
 const _: () = assert!(SSH_KEEPALIVE_MAX > 0);
 const _: () = assert!(!SSH_CLIENT_ID.is_empty());
 const _: () = assert!(SSH_WINDOW_SIZE > 0);
 const _: () = assert!(SSH_MAX_PACKET_SIZE > 0);
+const _: () = assert!(SSH_CHANNEL_BUFFER_SIZE > 0);
 const _: () = assert!(SSH_REKEY_TIME_SECS > 0);
 const _: () = assert!(SSH_REKEY_BYTE_LIMIT > 0);
 const _: () = assert!(SSH_RSA_MIN_BITS >= 2048);

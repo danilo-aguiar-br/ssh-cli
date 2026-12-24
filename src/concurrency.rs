@@ -326,8 +326,9 @@ pub struct IndexedResult<R> {
 ///
 /// - [`crate::signals::should_stop`]: **stops admission** (no new `spawn_one`);
 ///   in-flight units drain cooperatively (units should poll `should_stop`).
-/// - [`crate::signals::is_force_exit`]: **`JoinSet::abort_all`** then drain
-///   (same pattern as tunnel forwards). Aborted units surface as
+/// - [`crate::signals::is_force_exit`]: units get up to
+///   [`REMOTE_ABORT_GRACE_MS`](crate::constants::REMOTE_ABORT_GRACE_MS) to return what
+///   they already have, then **`JoinSet::abort_all`**. Aborted units surface as
 ///   [`JoinError::is_cancelled`].
 /// - Units never admitted are omitted from the result vec (callers treat partial
 ///   batch as cancelled remainder).
@@ -427,11 +428,7 @@ where
                 }
 
                 if crate::signals::is_force_exit() {
-                    tracing::debug!(remaining = set.len(), "fan-out: force_exit abort_all");
-                    set.abort_all();
-                    while let Some(j) = set.join_next_with_id().await {
-                        push_joined(&mut results, &mut task_index, j);
-                    }
+                    drain_then_abort(&mut set, &mut results, &mut task_index).await;
                     break;
                 }
 
@@ -453,11 +450,7 @@ where
                 crate::constants::FAN_OUT_SIGNAL_POLL_INTERVAL_MS,
             )) => {
                 if crate::signals::is_force_exit() {
-                    tracing::debug!(remaining = set.len(), "fan-out: force_exit abort_all (timer)");
-                    set.abort_all();
-                    while let Some(j) = set.join_next_with_id().await {
-                        push_joined(&mut results, &mut task_index, j);
-                    }
+                    drain_then_abort(&mut set, &mut results, &mut task_index).await;
                     break;
                 }
                 if admit && crate::signals::should_stop() {
@@ -470,6 +463,32 @@ where
 
     results.sort_by_key(|r| r.index);
     results
+}
+
+/// Ends the batch after a second stop signal.
+///
+/// The units see that signal too and return by themselves with the output they already
+/// received, which an immediate abort would throw away. Only a stuck host needs it.
+async fn drain_then_abort<R: 'static>(
+    set: &mut JoinSet<R>,
+    results: &mut Vec<IndexedResult<R>>,
+    task_index: &mut HashMap<TaskId, usize>,
+) {
+    let grace = std::time::Duration::from_millis(crate::constants::REMOTE_ABORT_GRACE_MS);
+    let drained = tokio::time::timeout(grace, async {
+        while let Some(j) = set.join_next_with_id().await {
+            push_joined(results, task_index, j);
+        }
+    })
+    .await;
+    if drained.is_ok() {
+        return;
+    }
+    tracing::debug!(remaining = set.len(), "fan-out: force_exit abort_all");
+    set.abort_all();
+    while let Some(j) = set.join_next_with_id().await {
+        push_joined(results, task_index, j);
+    }
 }
 
 fn push_joined<R>(

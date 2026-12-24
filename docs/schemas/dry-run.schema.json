@@ -16,7 +16,7 @@
     "ok": {
       "type": "boolean",
       "const": true,
-      "description": "True: producing a plan is itself a success. A plan for an operation that would fail is not produced — preconditions that the real run checks (host exists, import validates) run first, so a refusal surfaces as the same error the real run would give."
+      "description": "True: producing a plan is itself a success. The `vps-*` plans come after the checks of the real run (host exists, import validates), so a refusal surfaces as the same error the real run would give. The `sftp-rm` and `sftp-rmdir` plans check neither the registry nor the server, so an unknown host still gets a plan and the real run exits 66. A `secrets-init` plan without `--force` does not check whether an unused key already exists, and a `secrets-reencrypt` plan does not check for a missing key under `--allow-plaintext-secrets`, and the real run exits 64 in both cases."
     },
     "event": {
       "type": "string",
@@ -130,7 +130,7 @@
     },
     "vps": {
       "type": "string",
-      "description": "`sftp-rm` / `sftp-rmdir`: the registered host the operation targets"
+      "description": "`sftp-rm` / `sftp-rmdir`: the host name typed in this invocation. It is not looked up in the registry, so an unknown name still gets a plan and the real run exits 66."
     },
     "remote": {
       "type": "string",
@@ -151,12 +151,13 @@
     },
     "agent_shape": {
       "type": "object",
-      "description": "Present only when a global shaping flag (--select, --filter, --limit, --sort, --dedupe-by, --count-only, --truncate-content or --max-output-bytes) reduced this plan. Only the `vps-import` plan carries a collection to reduce, its `hosts` array. A reduced plan can hide the host that `replaces_existing` flags, so read that field from an unshaped plan.",
-      "required": ["input_count", "output_count", "dropped"],
+      "description": "Present only when a global shaping flag (--select, --filter, --limit, --sort, --dedupe-by, --count-only, --truncate-content or --max-output-bytes) was passed. Only the `vps-import` plan carries a collection to reduce, its `hosts` array, so only that plan reports input_count, output_count and dropped. Every other plan is a single record and reports selected, content_truncated and ignored instead, each one only when it applies. A reduced plan can hide the host that `replaces_existing` flags, so read that field from an unshaped plan.",
       "properties": {
-        "input_count": { "type": "integer", "minimum": 0, "description": "items in the array before shaping" },
-        "output_count": { "type": "integer", "minimum": 0, "description": "items left after shaping" },
-        "dropped": { "type": "integer", "minimum": 0, "description": "items removed by --filter, --limit or --dedupe-by" },
+        "input_count": { "type": "integer", "minimum": 0, "description": "items in the array before shaping, only on a plan with a collection" },
+        "output_count": { "type": "integer", "minimum": 0, "description": "items left after shaping, only on a plan with a collection" },
+        "dropped": { "type": "integer", "minimum": 0, "description": "items removed by --filter, --limit, --dedupe-by or --max-output-bytes, only on a plan with a collection" },
+        "selected": { "type": "array", "items": { "type": "string" }, "description": "keys passed to --select, only on a plan without a collection" },
+        "ignored": { "type": "array", "items": { "type": "string" }, "description": "shaping flags that cannot apply to a single record, only on a plan without a collection" },
         "content_truncated": { "type": "boolean", "description": "true when --truncate-content shortened at least one string" },
         "output_truncated": { "type": "boolean", "description": "true when --max-output-bytes dropped items to fit the byte budget" }
       }

@@ -177,7 +177,8 @@ fn parser_auth_flatten_on_exec() {
     match args.command {
         Command::Exec { auth, .. } => {
             assert!(auth.password_stdin);
-            assert_eq!(auth.key_path_string().as_deref(), Some("/tmp/id"));
+            let key = auth.key_path_string().expect("UTF-8 path");
+            assert_eq!(key.as_deref(), Some("/tmp/id"));
         }
         _ => panic!("exec"),
     }

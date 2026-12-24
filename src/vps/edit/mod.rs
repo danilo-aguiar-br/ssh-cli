@@ -45,6 +45,7 @@ mod apply_tests;
 mod auth;
 mod commit;
 
+pub(super) use apply::checked_tls_ca;
 pub use apply::{apply_fields, validate_tls, EditRequest, StdinSecrets};
 
 use crate::cli::OutputFormat;
@@ -53,7 +54,8 @@ use crate::errors::{SshCliError, SshCliResult};
 use crate::json_wire::{ExecTarget, TargetEcho, TargetSource};
 use crate::vps::active::{read_active_at, write_active_vps};
 use crate::vps::config_io::{load, lock_config, ConfigFile, ConfigGuard};
-use crate::vps::read_secret_stdin;
+use crate::vps::config_load::registry_exists;
+use crate::vps::{ensure_single_stdin_secret, read_secret_stdin};
 use anyhow::Result;
 use commit::commit_rename;
 use secrecy::SecretString;
@@ -165,9 +167,10 @@ pub fn run_edit(request: EditRequest, path: &Path, format: OutputFormat) -> Resu
 /// and leaves the disk alone.
 ///
 /// # Errors
-/// [`SshCliError::VpsNotFound`] when `path` does not exist.
+/// [`SshCliError::VpsNotFound`] when `path` does not exist, and [`SshCliError::Io`] when
+/// that cannot be told.
 pub(crate) fn require_registry(path: &Path, name: &str) -> SshCliResult<()> {
-    if path.exists() {
+    if registry_exists(path)? {
         return Ok(());
     }
     Err(SshCliError::VpsNotFound(name.to_owned()))
@@ -221,7 +224,11 @@ fn apply_edit(
 
     let mut record = file.hosts.remove(&request.name).ok_or_else(not_found)?;
     let updated = apply_fields(&mut record, request, secrets)?;
-    validate_tls(&record)?;
+    // A record of an earlier version may hold TLS options with TLS off. It still takes an
+    // edit that sets none of them.
+    if record.tls || request.sets_tls_option() {
+        validate_tls(&record)?;
+    }
     record.validate().map_err(SshCliError::from)?;
 
     let previous_name = request.name.clone();
@@ -366,17 +373,12 @@ fn merge_echo(fields: &mut serde_json::Value, echo: &TargetEcho) {
 /// [`SshCliError::InvalidArgument`] when more than one `--*-stdin` flag is set,
 /// or when `--no-input` forbids the read (see [`read_secret_stdin`]).
 fn read_stdin_secrets(request: &EditRequest) -> SshCliResult<StdinSecrets> {
-    let flags = usize::from(request.password_stdin)
-        + usize::from(request.key_passphrase_stdin)
-        + usize::from(request.sudo_password_stdin)
-        + usize::from(request.su_password_stdin);
-    if flags > 1 {
-        return Err(SshCliError::InvalidArgument(
-            "only one --*-stdin per one-shot invocation (stdin is drained once); \
-             run vps edit again for the remaining secrets"
-                .to_string(),
-        ));
-    }
+    ensure_single_stdin_secret(&[
+        request.password_stdin,
+        request.key_passphrase_stdin,
+        request.sudo_password_stdin,
+        request.su_password_stdin,
+    ])?;
     Ok(StdinSecrets {
         password: read_optional(request.password_stdin)?,
         key_passphrase: read_optional(request.key_passphrase_stdin)?,

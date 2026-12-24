@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danilo-aguiar-br/ssh-cli/docs/schemas/tunnel-listening.schema.json",
   "title": "tunnel listening JSON",
-  "description": "Structured stdout payload after local bind for `ssh-cli tunnel ... --json` (or global --output-format json). Process stays alive until --timeout-ms or signal.",
+  "description": "Structured stdout payload printed once the port is open for `ssh-cli tunnel ... --json` (or global --output-format json). In reverse mode the port opens on the server. The process stays alive until --timeout-ms, a signal, a lost connection or a listener error, and then prints tunnel-closed.schema.json.",
   "type": "object",
   "additionalProperties": true,
   "required": [
@@ -62,7 +62,7 @@
     },
     "bind": {
       "type": "string",
-      "description": "Effective local bind address (G-TUN-R06). Lets an agent audit from the contract alone whether the forwarded service was published beyond loopback; `127.0.0.1` is the default."
+      "description": "Address the listener was asked to use (G-TUN-R06), `127.0.0.1` by default. In `local`, `socks5` and `streamlocal` this process opened it, so it shows whether the service was published beyond loopback. In `reverse` it is the address requested from the server, which may open another: OpenSSH listens on every interface with `GatewayPorts yes`. The CLI then refuses connections that come from other machines, but the port stays open there."
     }
   }
 }

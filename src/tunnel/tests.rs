@@ -540,12 +540,8 @@ fn replace_host_key_reaches_the_connection_config() {
 
 // ── G-TUN-R07 / R11 / R12: the shutdown event, previously asserted only in prose ──
 
-// `close_reason_is_derived_from_the_flags_the_loop_managed_to_set` lives beside the
-// type it exercises, in `src/tunnel/stats.rs`: it is a pure unit test over
-// `TunnelStats`, with no listener, no runtime and no client.
-
 #[test]
-fn only_an_accept_error_makes_the_closed_event_not_ok() {
+fn a_loop_that_died_early_makes_the_closed_event_not_ok() {
     use crate::json_wire::TunnelCloseReason;
 
     for reason in [TunnelCloseReason::Deadline, TunnelCloseReason::Signal] {
@@ -555,6 +551,7 @@ fn only_an_accept_error_makes_the_closed_event_not_ok() {
             bind: "127.0.0.1",
             local_port: 8080,
             forwards_served: 0,
+            forwards_failed: 0,
             capacity_waits: 0,
             duration_ms: 10,
             mode: "local",
@@ -568,14 +565,15 @@ fn only_an_accept_error_makes_the_closed_event_not_ok() {
         bind: "127.0.0.1",
         local_port: 8080,
         forwards_served: 0,
+        forwards_failed: 0,
         capacity_waits: 0,
         duration_ms: 10,
         mode: "local",
     });
     assert!(
         !v.ok,
-        "the process still exits 0 for having bound, so `ok` is the only field that \
-         distinguishes a loop that died seconds into a five-minute deadline"
+        "a reader of the event alone must be able to tell a loop that died seconds \
+         into a five-minute deadline from one that served all of it"
     );
 }
 
@@ -587,6 +585,7 @@ fn closed_event_reports_the_counters_it_was_given() {
         bind: "0.0.0.0",
         local_port: 15_432,
         forwards_served: 7,
+        forwards_failed: 2,
         capacity_waits: 3,
         duration_ms: 60_000,
         mode: "socks5",

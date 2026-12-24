@@ -22,6 +22,8 @@ mod acme;
 #[cfg(feature = "tls")]
 mod acme_error_map;
 #[cfg(feature = "tls")]
+mod acme_order;
+#[cfg(feature = "tls")]
 mod client_config;
 #[cfg(feature = "tls")]
 pub mod commands;
@@ -38,9 +40,11 @@ mod provider;
 
 #[cfg(feature = "tls")]
 pub use acme::{
-    acme_complete, acme_issue_print_challenge, acme_list, acme_status, create_account,
-    load_account_status, AcmeDirectory,
+    acme_issue_print_challenge, acme_list, acme_status, create_account, load_account_status,
+    AcmeDirectory,
 };
+#[cfg(feature = "tls")]
+pub use acme_order::acme_complete;
 #[cfg(feature = "tls")]
 pub use client_config::{build_client_config, TlsClientOptions};
 #[cfg(feature = "tls")]
@@ -66,10 +70,12 @@ pub struct TlsConnectOptions {
     pub client_cert: Option<std::path::PathBuf>,
     /// Optional client private key PEM path (mTLS; required with cert).
     pub client_key: Option<std::path::PathBuf>,
+    /// PEM file of the only CAs to trust for this host. `None` trusts the public ones.
+    pub root_ca: Option<std::path::PathBuf>,
 }
 
 impl TlsConnectOptions {
-    /// Builds options from host + optional mTLS paths.
+    /// Builds options from host + optional mTLS paths, trusting the public CAs.
     ///
     /// # Errors
     /// Returns [`crate::errors::SshCliError::InvalidArgument`] when only one of
@@ -98,8 +104,24 @@ impl TlsConnectOptions {
             sni: sni_trim.to_owned(),
             client_cert,
             client_key,
+            root_ca: None,
         })
     }
+}
+
+/// Checks a CA file before it is stored. Every connection reads the file again.
+///
+/// Without the `tls` feature nothing is checked, because no such connection can be made.
+///
+/// # Errors
+/// [`crate::errors::SshCliError::FileNotFound`] when `path` does not exist, and
+/// [`crate::errors::SshCliError::InvalidArgument`] when it holds no valid certificate.
+pub(crate) fn check_root_ca(path: &std::path::Path) -> crate::errors::SshCliResult<()> {
+    #[cfg(feature = "tls")]
+    client_config::load_root_store(path)?;
+    #[cfg(not(feature = "tls"))]
+    let _ = path;
+    Ok(())
 }
 
 /// Stub when feature `tls` is disabled: install is a no-op; dials fail closed.

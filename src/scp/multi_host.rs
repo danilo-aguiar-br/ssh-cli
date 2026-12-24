@@ -4,13 +4,17 @@
 //! Multi-host SCP paths using bounded concurrency.
 
 use super::batch::{
-    cancelled_host_scp, finish_scp_batch, finish_scp_nested_batch, multi_file_upload_on_session,
-    validate_local_upload_sources,
+    cancelled_host_scp, ensure_distinct_downloads, finish_scp_batch, finish_scp_nested_batch,
+    multi_file_download_on_session, multi_file_upload_on_session, validate_remote_sources,
+    validate_upload,
 };
-use super::{apply_scp_options, HostScpResult, ScpOptions};
-use crate::errors::SshCliError;
-use crate::ssh::client::{SshClient, SshClientTrait};
+use super::{apply_scp_options, connect_host, HostScpResult, ScpOptions};
+use crate::concurrency::map_bounded_with;
+use crate::errors::{SshCliError, SshCliResult};
+use crate::ssh::client::SshClientTrait;
+use crate::ssh::sftp_path::host_path_component;
 use crate::vps;
+use crate::vps::model::VpsRecord;
 use std::path::{Path, PathBuf};
 
 pub(crate) async fn run_scp_multi_host_multi_file_upload(
@@ -20,7 +24,7 @@ pub(crate) async fn run_scp_multi_host_multi_file_upload(
     config_override: Option<PathBuf>,
     opts: ScpOptions,
 ) -> anyhow::Result<()> {
-    validate_local_upload_sources(&sources).await?;
+    validate_upload(&sources, remote_dir).await?;
     let path = vps::resolve_config_path(config_override.as_deref())?;
     let file = vps::load(&path)?;
     let jobs = vps::resolve_host_jobs(selection, &file)?;
@@ -42,7 +46,7 @@ pub(crate) async fn run_scp_multi_host_multi_file_upload(
         "multi-host multi-file scp upload (session reuse per host)"
     );
 
-    let results = crate::concurrency::map_bounded(jobs, limit, move |(name, mut record)| {
+    let work = move |(name, mut record): (String, VpsRecord)| {
         let opts = opts_arc.clone();
         let path_c = path_c.clone();
         let remote_dir = remote_dir.clone();
@@ -61,8 +65,7 @@ pub(crate) async fn run_scp_multi_host_multi_file_upload(
                     .collect();
             }
             apply_scp_options(&mut record, opts.as_ref());
-            let cfg = vps::build_connection_config(&record, Some(&path_c), replace);
-            match <SshClient as SshClientTrait>::connect(cfg).await {
+            match connect_host(&record, &path_c, replace).await {
                 Ok(client) => {
                     let out = multi_file_upload_on_session(
                         client.as_ref(),
@@ -74,22 +77,24 @@ pub(crate) async fn run_scp_multi_host_multi_file_upload(
                     let _ = client.disconnect().await;
                     out
                 }
-                Err(e) => {
-                    vec![HostScpResult {
-                        name,
-                        ok: false,
-                        bytes: None,
-                        duration_ms: None,
-                        local: None,
-                        error: Some(e.to_string()),
-                    }]
-                }
+                Err(e) => vec![HostScpResult::failed(name, None, &e)],
             }
         }
-    })
-    .await;
+    };
+    let results = map_bounded_with(jobs, limit, work, |rows| rows.iter().any(|h| !h.ok)).await;
 
     finish_scp_nested_batch("upload", results, &names, limit, json)
+}
+
+/// Checks the final names of one host and creates its folder, before the first file.
+async fn prepare_host_downloads(
+    client: &dyn SshClientTrait,
+    remotes: &[PathBuf],
+    host_subdir: &Path,
+) -> SshCliResult<()> {
+    ensure_distinct_downloads(remotes, client.is_windows_server())?;
+    tokio::fs::create_dir_all(host_subdir).await?;
+    Ok(())
 }
 
 /// G-PAR-48: multi-host × multi-file download — local paths host-suffixed under dest dir.
@@ -100,6 +105,7 @@ pub(crate) async fn run_scp_multi_host_multi_file_download(
     config_override: Option<PathBuf>,
     opts: ScpOptions,
 ) -> anyhow::Result<()> {
+    validate_remote_sources(&remotes)?;
     let dest_meta = tokio::fs::metadata(local_dir).await;
     match dest_meta {
         Ok(m) if m.is_file() => {
@@ -137,12 +143,12 @@ pub(crate) async fn run_scp_multi_host_multi_file_download(
         "multi-host multi-file scp download (session reuse per host)"
     );
 
-    let results = crate::concurrency::map_bounded(jobs, limit, move |(name, mut record)| {
+    let work = move |(name, mut record): (String, VpsRecord)| {
         let opts = opts_arc.clone();
         let path_c = path_c.clone();
-        let local_dir = local_dir.clone();
         let remotes = remotes_c.clone();
-        let host_safe = name.replace(['/', '\\'], "_");
+        // Avoid collisions across hosts: dest/host/basename
+        let host_subdir = local_dir.join(host_path_component(&name));
         async move {
             if crate::signals::should_stop() {
                 return remotes
@@ -151,76 +157,30 @@ pub(crate) async fn run_scp_multi_host_multi_file_download(
                     .collect();
             }
             apply_scp_options(&mut record, opts.as_ref());
-            let cfg = vps::build_connection_config(&record, Some(&path_c), replace);
-            let mut out = Vec::with_capacity(remotes.len());
-            match <SshClient as SshClientTrait>::connect(cfg).await {
+            match connect_host(&record, &path_c, replace).await {
                 Ok(client) => {
-                    for (idx, remote) in remotes.iter().enumerate() {
-                        let label = format!("{}:{}", name, remote.display());
-                        if crate::signals::should_stop() {
-                            out.push(cancelled_host_scp(label, None));
-                            for remote in &remotes[idx + 1..] {
-                                out.push(cancelled_host_scp(
-                                    format!("{name}:{}", remote.display()),
-                                    None,
-                                ));
-                            }
-                            break;
+                    let ready =
+                        prepare_host_downloads(client.as_ref(), &remotes, &host_subdir).await;
+                    let out = match ready {
+                        Ok(()) => {
+                            multi_file_download_on_session(
+                                client.as_ref(),
+                                &remotes,
+                                &host_subdir,
+                                Some(&name),
+                            )
+                            .await
                         }
-                        let base = remote
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "file".into());
-                        // Avoid collisions across hosts: dest/host_safe/basename
-                        let host_subdir = local_dir.join(&host_safe);
-                        if let Err(e) = tokio::fs::create_dir_all(&host_subdir).await {
-                            out.push(HostScpResult {
-                                name: label,
-                                ok: false,
-                                bytes: None,
-                                duration_ms: None,
-                                local: None,
-                                error: Some(e.to_string()),
-                            });
-                            continue;
-                        }
-                        let local = host_subdir.join(&base);
-                        match client.download(remote, &local).await {
-                            Ok(t) => out.push(HostScpResult {
-                                name: label,
-                                ok: true,
-                                bytes: Some(t.bytes_transferred),
-                                duration_ms: Some(t.duration_ms),
-                                local: Some(local.display().to_string()),
-                                error: None,
-                            }),
-                            Err(e) => out.push(HostScpResult {
-                                name: label,
-                                ok: false,
-                                bytes: None,
-                                duration_ms: None,
-                                local: Some(local.display().to_string()),
-                                error: Some(e.to_string()),
-                            }),
-                        }
-                    }
+                        Err(e) => vec![HostScpResult::failed(name, None, &e)],
+                    };
                     let _ = client.disconnect().await;
+                    out
                 }
-                Err(e) => {
-                    out.push(HostScpResult {
-                        name,
-                        ok: false,
-                        bytes: None,
-                        duration_ms: None,
-                        local: None,
-                        error: Some(e.to_string()),
-                    });
-                }
+                Err(e) => vec![HostScpResult::failed(name, None, &e)],
             }
-            out
         }
-    })
-    .await;
+    };
+    let results = map_bounded_with(jobs, limit, work, |rows| rows.iter().any(|h| !h.ok)).await;
 
     finish_scp_nested_batch("download", results, &names, limit, json)
 }
@@ -251,7 +211,7 @@ pub(crate) async fn run_scp_all_upload(
 
     let json = opts.json;
     let opts_arc = std::sync::Arc::new(opts);
-    let results = crate::concurrency::map_bounded(jobs, limit, move |(name, mut record)| {
+    let work = move |(name, mut record): (String, VpsRecord)| {
         let opts = opts_arc.clone();
         let local_owned = local_owned.clone();
         let remote_owned = remote_owned.clone();
@@ -261,42 +221,18 @@ pub(crate) async fn run_scp_all_upload(
                 return cancelled_host_scp(name, Some(local_owned.display().to_string()));
             }
             apply_scp_options(&mut record, opts.as_ref());
-            let cfg = vps::build_connection_config(&record, Some(&path_c), replace);
-            match <SshClient as SshClientTrait>::connect(cfg).await {
+            let result = match connect_host(&record, &path_c, replace).await {
                 Ok(client) => {
                     let result = client.upload(&local_owned, &remote_owned).await;
                     let _ = client.disconnect().await;
-                    match result {
-                        Ok(t) => HostScpResult {
-                            name,
-                            ok: true,
-                            bytes: Some(t.bytes_transferred),
-                            duration_ms: Some(t.duration_ms),
-                            local: Some(local_owned.display().to_string()),
-                            error: None,
-                        },
-                        Err(e) => HostScpResult {
-                            name,
-                            ok: false,
-                            bytes: None,
-                            duration_ms: None,
-                            local: Some(local_owned.display().to_string()),
-                            error: Some(e.to_string()),
-                        },
-                    }
+                    result
                 }
-                Err(e) => HostScpResult {
-                    name,
-                    ok: false,
-                    bytes: None,
-                    duration_ms: None,
-                    local: Some(local_owned.display().to_string()),
-                    error: Some(e.to_string()),
-                },
-            }
+                Err(e) => Err(e),
+            };
+            HostScpResult::from_transfer(name, &local_owned, result)
         }
-    })
-    .await;
+    };
+    let results = map_bounded_with(jobs, limit, work, |h| !h.ok).await;
 
     finish_scp_batch("upload", results, &names, limit, json)
 }
@@ -327,56 +263,31 @@ pub(crate) async fn run_scp_all_download(
         "multi-host scp download fan-out"
     );
 
-    let results = crate::concurrency::map_bounded(jobs, limit, move |(name, mut record)| {
+    let work = move |(name, mut record): (String, VpsRecord)| {
         let opts = opts_arc.clone();
         let remote_owned = remote_owned.clone();
-        let local_path = PathBuf::from(format!(
-            "{}.{}",
-            local_prefix.display(),
-            name.replace(['/', '\\'], "_")
-        ));
+        let mut local_path = local_prefix.clone().into_os_string();
+        local_path.push(".");
+        local_path.push(host_path_component(&name));
+        let local_path = PathBuf::from(local_path);
         let path_c = path_c.clone();
         async move {
             if crate::signals::should_stop() {
                 return cancelled_host_scp(name, Some(local_path.display().to_string()));
             }
             apply_scp_options(&mut record, opts.as_ref());
-            let cfg = vps::build_connection_config(&record, Some(&path_c), replace);
-            match <SshClient as SshClientTrait>::connect(cfg).await {
+            let result = match connect_host(&record, &path_c, replace).await {
                 Ok(client) => {
                     let result = client.download(&remote_owned, &local_path).await;
                     let _ = client.disconnect().await;
-                    match result {
-                        Ok(t) => HostScpResult {
-                            name,
-                            ok: true,
-                            bytes: Some(t.bytes_transferred),
-                            duration_ms: Some(t.duration_ms),
-                            local: Some(local_path.display().to_string()),
-                            error: None,
-                        },
-                        Err(e) => HostScpResult {
-                            name,
-                            ok: false,
-                            bytes: None,
-                            duration_ms: None,
-                            local: Some(local_path.display().to_string()),
-                            error: Some(e.to_string()),
-                        },
-                    }
+                    result
                 }
-                Err(e) => HostScpResult {
-                    name,
-                    ok: false,
-                    bytes: None,
-                    duration_ms: None,
-                    local: Some(local_path.display().to_string()),
-                    error: Some(e.to_string()),
-                },
-            }
+                Err(e) => Err(e),
+            };
+            HostScpResult::from_transfer(name, &local_path, result)
         }
-    })
-    .await;
+    };
+    let results = map_bounded_with(jobs, limit, work, |h| !h.ok).await;
 
     finish_scp_batch("download", results, &names, limit, json)
 }

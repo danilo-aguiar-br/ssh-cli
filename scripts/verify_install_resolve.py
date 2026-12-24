@@ -46,10 +46,10 @@ RC_PINS = re.compile(
     re.MULTILINE,
 )
 
-# Security floor from the advisories, not a preferred line: RUSTSEC-2026-0495 is patched
-# in `>=0.65.0` (RUSTSEC-2026-0492 in `>=0.63.1`), so 0.60.3 to 0.64.x now resolve to a
-# vulnerable client and must fail this gate.
-RUSSH_FLOOR = (0, 65, 0)
+# Security floor from the advisories, not a preferred line: GHSA-2g9f-8rqf-xc75 and
+# GHSA-m769-ww2m-fh88 are patched in 0.67.0, which was yanked, so anything below 0.67.1
+# resolves to a vulnerable client and must fail this gate.
+RUSSH_FLOOR = (0, 67, 1)
 
 
 def locked_version(lock_text: str, package: str) -> Optional[str]:
@@ -151,7 +151,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         lock_text = gk.read_text(tmp / "Cargo.lock")
 
-        note("==> russh patched check (>= 0.65.0)")
+        note("==> russh patched check (>= 0.67.1)")
         if re.search(r'^name = "russh"\r?$', lock_text, re.MULTILINE) is None:
             return fail("russh missing from resolved lock")
         russh = locked_version(lock_text, "russh")
@@ -164,7 +164,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if parsed < RUSSH_FLOOR:
             if parsed >= (0, 60, 0):
                 return fail(
-                    f"russh {russh} below security floor 0.65.0 (RUSTSEC-2026-0492/0495)"
+                    f"russh {russh} below security floor 0.67.1 (GHSA-2g9f/GHSA-m769)"
                 )
             return fail(f"russh {russh} too old")
 

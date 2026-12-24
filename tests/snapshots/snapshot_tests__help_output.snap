@@ -132,8 +132,9 @@ Global options:
           Prefer OS keyring for the primary key (CLI flag only; no product env store)
 
       --timeout <MS>
-          Global default timeout in milliseconds for SSH ops (exec/scp/health-check). Local
-          `--timeout` on a subcommand wins. Tunnel still requires `--timeout-ms`
+          Global default timeout in milliseconds for SSH ops (exec/scp/health-check) and for ACME
+          (120000 when absent). Local `--timeout` on a subcommand wins. Tunnel still requires
+          `--timeout-ms`
 
       --max-concurrency <N>
           Cap concurrent multi-host SSH sessions / tunnel forwards (1..=`MAX_CONCURRENCY`).
@@ -145,8 +146,8 @@ Global options:
           Stop admitting new multi-host units after the first failure (G-O1).
           
           Default: continue all hosts (agent-friendly partial success). In-flight units still
-          finish; never-started hosts are omitted from batch results unless callers pad skipped
-          rows.
+          finish; a never-started host stays in the batch results with `error_code` `not_attempted`
+          and `retryable: true`.
 
       --scp-file-concurrency <N>
           Max concurrent SCP file transfers on **one** SSH session (G-O4).
@@ -170,9 +171,10 @@ Exit status:
   66   VPS or input file not found
   69   required service unavailable (locked OS keyring, expired config lock wait)
   70   internal software failure
-  73   cannot create the config or output file
+  73   no home folder for the config, pass --config-dir
   74   I/O error, SSH connection failure or timeout
   77   authentication rejected, host key changed or sudo policy
+  129  terminal closed (SIGHUP)
   130  interrupted by SIGINT
-  141  broken pipe on stdout or stderr
+  141  broken pipe on stdout
   143  terminated by SIGTERM

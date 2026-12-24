@@ -25,7 +25,7 @@
     "target_source": {
       "type": "string",
       "enum": ["argv", "active_marker", "selector"],
-      "description": "How the target was designated: `argv` for a name typed in this invocation, `selector` for --all/--hosts. Transfers never read the active marker, so `active_marker` does not occur here. Without this field a fleet transfer and a single-host transfer to the same name were byte-identical on the wire."
+      "description": "How the target was designated. Always `argv` in this document: the host was typed in this invocation. --all and --hosts print sftp-batch.schema.json instead, and transfers never read the active marker."
     },
     "host_resolved": {
       "type": "string",
@@ -44,10 +44,11 @@
     },
     "direction": { "type": "string", "enum": ["upload", "download"] },
     "vps": { "type": "string" },
-    "local": { "type": "string" },
-    "remote": { "type": "string" },
-    "bytes": { "type": "integer", "minimum": 0 },
+    "local": { "type": "string", "description": "Local path. With several files in one upload it is only the first file, and with several files in one download it is the destination directory." },
+    "remote": { "type": "string", "description": "Remote path. With several files in one upload it is the destination directory, and with several files in one download it is only the first file." },
+    "bytes": { "type": "integer", "minimum": 0, "description": "Bytes copied. With several files it is the total of all of them." },
     "duration_ms": { "type": "integer", "minimum": 0 },
-    "recursive": { "type": "boolean" }
+    "recursive": { "type": "boolean" },
+    "skipped": { "type": "integer", "minimum": 0, "description": "Entries left out of a recursive copy: links, FIFOs and devices. Always 0 for a single file. Absent in events written before 0.5.7." }
   }
 }

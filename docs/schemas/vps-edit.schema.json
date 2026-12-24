@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danilo-aguiar-br/ssh-cli/docs/schemas/vps-edit.schema.json",
   "title": "vps edit JSON",
-  "description": "Payload of `ssh-cli vps edit <NAME> [flags] --json`. Every change is applied under one config lock, and the record is validated before anything is written, so a rejected edit leaves the file byte-identical. `updated` names only the fields whose stored value changed, which lets an agent tell an applied flag from one it merely mentioned; it is empty when every requested value already matched. An invocation with no field, rename or clear flag is refused with exit 64 before any envelope exists. `vps edit --name` reaches the same code path as `vps rename`, so that invocation emits `vps-renamed` and carries `active_rewritten` beside `previous_name`: one operation, one event name, and the caller never branches on a string to learn what it asked for.",
+  "description": "Payload of `ssh-cli vps edit <NAME> [flags] --json`. Every change is applied under one config lock, and the record is validated before anything is written, so a rejected edit leaves the file byte-identical. `updated` names only the fields whose stored value changed, which lets an agent tell an applied flag from one it merely mentioned; it is empty when every requested value already matched. `--no-key` can list `key_path` and `key_passphrase`. An invocation with no field, rename or clear flag is refused with exit 64 before any envelope exists. `vps edit --name` reaches the same code path as `vps rename`, so that invocation emits `vps-renamed` and carries `active_rewritten` beside `previous_name`: one operation, one event name, and the caller never branches on a string to learn what it asked for.",
   "type": "object",
   "additionalProperties": true,
   "required": [
@@ -57,10 +57,11 @@
           "tls_sni",
           "tls_client_cert",
           "tls_client_key",
+          "tls_ca",
           "tags"
         ]
       },
-      "description": "Fields whose stored value changed, in application order, each at most once. Empty when every requested value already matched or when the invocation only renamed the host. Switching the primary auth method lists the new method and every field it cleared, but only the cleared fields that held a value: `--key` can list `key_path`, `password`, `use_agent`, `agent_socket` and, for a different key without a new passphrase, `key_passphrase`; `--password` can list `password`, `key_path`, `key_passphrase`, `use_agent` and `agent_socket`; `--use-agent` can list `use_agent`, `password`, `key_path` and `key_passphrase`. An invocation with no field, rename or clear flag is refused with exit 64 before any envelope exists."
+      "description": "Fields whose stored value changed, in application order, each at most once. Empty when every requested value already matched or when the invocation only renamed the host. Switching the primary auth method lists the new method and every field it cleared, but only the cleared fields that held a value: `--key` can list `key_path`, `password`, `use_agent`, `agent_socket` and, for a different key without a new passphrase, `key_passphrase`; `--password` can list `password`, `key_path`, `key_passphrase`, `use_agent` and `agent_socket`; `--use-agent` can list `use_agent`, `password`, `key_path` and `key_passphrase`. `--no-key` can list `key_path` and `key_passphrase`. An invocation with no field, rename or clear flag is refused with exit 64 before any envelope exists."
     },
     "target_resolved": {
       "type": "string",

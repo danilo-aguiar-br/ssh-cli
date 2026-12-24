@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danilo-aguiar-br/ssh-cli/docs/schemas/su-exec.schema.json",
   "title": "su-exec JSON",
-  "description": "Success payload of `ssh-cli su-exec <VPS> <COMMAND> --json` on a single host. Failures use error-envelope.schema.json instead. Carries no `event` discriminator. With more than one command (`--step`) one document is printed per step, each with the extra fields `step` and `command`.",
+  "description": "Output of `ssh-cli su-exec <VPS> <COMMAND> --json` on a single host, printed on stdout. Failures also print error-envelope.schema.json on stderr. This document is present on a failure when the remote command had already produced output: a non-zero exit, or a run cut by a timeout, a signal or a lost session, where it holds the partial output (exit_code null, and the truncated_* flags true unless the server had already said the output was over). Read the process exit code before treating it as success. After Ctrl+C or SIGTERM with a confirmed end no error envelope follows. Carries no `event` discriminator. With more than one command (`--step`) one document is printed per step, each with the extra fields `step` and `command`.",
   "type": "object",
   "additionalProperties": true,
   "required": [
@@ -45,18 +45,28 @@
     "stderr": {
       "type": "string"
     },
+    "stdout_base64": {
+      "type": "string",
+      "description": "Original bytes of `stdout` in standard base64 with padding. Present only when `stdout` held bytes that are not valid UTF-8, which the text replaces by U+FFFD; it covers exactly the excerpt delivered in `stdout`. --truncate-content removes this field instead of cutting it when it is over the limit."
+    },
+    "stderr_base64": {
+      "type": "string",
+      "description": "Original bytes of `stderr`, under the same rules as stdout_base64"
+    },
     "exit_code": {
       "type": [
         "integer",
         "null"
       ],
-      "description": "Remote exit code, always present and null when the remote side reported none"
+      "description": "Remote exit code, always present and null when the remote side reported none: partial output of a run cut by a timeout, a signal or a lost session, or a command that ended without telling its code. A null comes with an error envelope on stderr, except after a signal whose remote end was confirmed, which prints no envelope and exits 129, 130 or 143"
     },
     "truncated_stdout": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "True when some stdout may be missing: over the character limit, or the run was cut or the session dropped before the server said the output was over"
     },
     "truncated_stderr": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Same rule as truncated_stdout, for stderr"
     },
     "duration_ms": {
       "type": "integer"

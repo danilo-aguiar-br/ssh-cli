@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! RFC 3339 timestamps as `DateTime<Utc>` newtypes (G-DOM-03).
+//! RFC 3339 timestamps as a UTC newtype (G-DOM-03).
 //!
 //! Wire format remains a canonical RFC 3339 string (TOML/JSON agent contract).
-//! Construction always uses [`Utc::now`] — never `Local::now`.
+//! Construction always uses the UTC clock, never the local one. The date crate behind
+//! it stays private, so replacing it does not change the public API.
 #![forbid(unsafe_code)]
 
 use super::error::DomainError;
-use chrono::{DateTime, Utc};
+use ::time::format_description::well_known::Rfc3339;
+use ::time::{OffsetDateTime, UtcOffset};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -15,7 +17,7 @@ use std::fmt;
 /// Used for `VpsRecord.added_at`, ACME `created_at`, and any audit timestamp.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Rfc3339Utc(DateTime<Utc>);
+pub struct Rfc3339Utc(OffsetDateTime);
 
 /// Alias: VPS registry inclusion time.
 pub type AddedAt = Rfc3339Utc;
@@ -27,14 +29,17 @@ impl Rfc3339Utc {
     /// Current UTC instant.
     #[must_use]
     pub fn now() -> Self {
-        Self(Utc::now())
+        Self(OffsetDateTime::now_utc())
     }
 
     /// Parses an external RFC 3339 string into UTC.
     ///
+    /// The date and the time may be separated by `T`, `t` or one space. A leap second
+    /// (`:60`) is read as second 59, and fraction digits after the ninth are dropped.
+    ///
     /// # Errors
-    /// Returns a [`DomainError`] when the input is empty, longer than 64 bytes, or not a valid
-    /// RFC 3339 timestamp.
+    /// Returns a [`DomainError`] when the input is empty, longer than 64 bytes, not a valid
+    /// RFC 3339 timestamp, or past the year 9999 in UTC.
     ///
     /// # Examples
     ///
@@ -52,45 +57,64 @@ impl Rfc3339Utc {
         if s.len() > 64 {
             return Err(DomainError::new("rfc3339", "timestamp too long (max 64)"));
         }
-        DateTime::parse_from_rfc3339(s)
-            .map(|d| Self(d.with_timezone(&Utc)))
-            .map_err(|e| DomainError::new("rfc3339", e.to_string()))
-    }
-
-    /// Wraps an already-UTC datetime (infallible).
-    #[must_use]
-    pub const fn from_utc(dt: DateTime<Utc>) -> Self {
-        Self(dt)
-    }
-
-    /// Borrows the inner UTC datetime.
-    #[must_use]
-    pub const fn as_datetime(&self) -> &DateTime<Utc> {
-        &self.0
-    }
-
-    /// Consumes into [`DateTime<Utc>`].
-    #[must_use]
-    pub const fn into_inner(self) -> DateTime<Utc> {
-        self.0
+        let invalid = || DomainError::new("rfc3339", "not a valid RFC 3339 timestamp");
+        // Every field before the fraction has a fixed width: `YYYY-MM-DDTHH:MM:` then `SS`.
+        let (Some(head), Some(second), Some(tail)) = (s.get(..17), s.get(17..19), s.get(19..))
+        else {
+            return Err(invalid());
+        };
+        // The parser takes any byte as the separator.
+        if !matches!(head.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+            return Err(invalid());
+        }
+        // The parser takes a leap second only at the end of a month, and only the ASCII
+        // minus sign. Registries already on disk may hold the wider forms.
+        let second = if second == "60" { "59" } else { second };
+        let text = format!("{head}{second}{}", tail.replace('\u{2212}', "-"));
+        OffsetDateTime::parse(&text, &Rfc3339)
+            .map_err(|e| DomainError::new("rfc3339", e.to_string()))?
+            .checked_to_offset(UtcOffset::UTC)
+            .map(Self)
+            .ok_or_else(invalid)
     }
 
     /// Canonical RFC 3339 string.
     #[must_use]
     pub fn to_rfc3339(&self) -> String {
-        self.0.to_rfc3339()
+        self.to_string()
     }
 }
 
+/// Always `+00:00`, never `Z`, with a fraction of 0, 3, 6 or 9 digits: the exact text
+/// that every registry already on disk carries.
 impl fmt::Display for Rfc3339Utc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.to_rfc3339())
+        let at = self.0;
+        let year = at.year();
+        // The sign counts in the width, and the digits must still be four.
+        let year_width = if year < 0 { 5 } else { 4 };
+        write!(
+            f,
+            "{year:0year_width$}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            u8::from(at.month()),
+            at.day(),
+            at.hour(),
+            at.minute(),
+            at.second()
+        )?;
+        match at.nanosecond() {
+            0 => {}
+            n if n % 1_000_000 == 0 => write!(f, ".{:03}", n / 1_000_000)?,
+            n if n % 1_000 == 0 => write!(f, ".{:06}", n / 1_000)?,
+            n => write!(f, ".{n:09}")?,
+        }
+        f.write_str("+00:00")
     }
 }
 
 impl Serialize for Rfc3339Utc {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.0.to_rfc3339())
+        s.collect_str(self)
     }
 }
 
@@ -98,18 +122,6 @@ impl<'de> Deserialize<'de> for Rfc3339Utc {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         Self::try_new(s).map_err(serde::de::Error::custom)
-    }
-}
-
-impl From<DateTime<Utc>> for Rfc3339Utc {
-    fn from(dt: DateTime<Utc>) -> Self {
-        Self(dt)
-    }
-}
-
-impl From<Rfc3339Utc> for DateTime<Utc> {
-    fn from(v: Rfc3339Utc) -> Self {
-        v.0
     }
 }
 
@@ -121,10 +133,10 @@ impl TryFrom<String> for Rfc3339Utc {
     }
 }
 
-impl TryFrom<&str> for Rfc3339Utc {
-    type Error = DomainError;
+impl std::str::FromStr for Rfc3339Utc {
+    type Err = DomainError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_new(value)
     }
 }
@@ -136,7 +148,7 @@ mod tests {
     #[test]
     fn parses_rfc3339_and_normalizes_to_utc() {
         let t = Rfc3339Utc::try_new("2014-11-28T21:00:09+09:00").unwrap();
-        assert_eq!(t.as_datetime().to_rfc3339(), "2014-11-28T12:00:09+00:00");
+        assert_eq!(t.to_rfc3339(), "2014-11-28T12:00:09+00:00");
     }
 
     #[test]

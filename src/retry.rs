@@ -19,15 +19,16 @@
 //! Remote shell commands and file transfers are **not** assumed idempotent.
 //! Blind retry would violate least privilege and the one-shot contract
 //! (rule: disable retry for operations not marked idempotent).
-//! Agents use exit `74` + `retryable: true` and apply this policy externally.
+//! Agents use `retryable: true` and apply this policy externally.
 //!
 //! # Agent contract (documented SLA)
 //!
 //! - Retry **at most** [`crate::constants::AGENT_RETRY_MAX_RETRIES`] times after
-//!   the first failure on transient network/SSH IO
-//!   (exit [`crate::errors::exit_codes::EX_IOERR`]).
+//!   a failure whose envelope says `retryable: true`. Exit
+//!   [`crate::errors::exit_codes::EX_IOERR`] alone does not decide: it also covers a
+//!   full disk, a refused certificate and a refusal by the server.
 //! - Never blind-retry exits `64`, `65`, `66`, `77`, `1` (remote command),
-//!   signals (`130`/`143`), or pipe (`141`).
+//!   signals (`129`/`130`/`143`), or pipe (`141`).
 //! - Sleep with full-jitter exponential backoff ([`crate::retry::backoff_full_jitter`]).
 //! - Kill switch for embedding tools: `RetryConfig { enabled: false, .. }` or
 //!   `max_retries: 0`.
@@ -76,8 +77,8 @@ pub struct RetryConfig {
 impl RetryConfig {
     /// Agent-facing defaults (enabled) for **process re-invocation** only.
     ///
-    /// Justification: matches `docs/AGENTS.md` — at most two retries on exit 74
-    /// with backoff; not used inside product `exec` paths.
+    /// At most two retries with backoff, only when the envelope says `retryable: true`;
+    /// not used inside product `exec` paths.
     #[must_use]
     pub const fn agent_default() -> Self {
         Self {
@@ -165,14 +166,14 @@ pub fn backoff_full_jitter(base_ms: u64, attempt: u32, max_delay_ms: u64) -> Dur
     Duration::from_millis(pick)
 }
 
-/// Sysexits mapping: which process exits agents may re-invoke with backoff.
+/// Whether the exit code **alone** proves that repeating the same argv may help.
 ///
-/// Only [`exit_codes::EX_IOERR`] (74) is network/SSH-IO retryable. Auth (`77`),
-/// usage (`64`), data (`65`), no-input (`66`), remote command (`1`), signals and
-/// pipe are permanent for the same argv.
+/// Only [`exit_codes::EX_UNAVAILABLE`] (69) does. [`exit_codes::EX_IOERR`] (74) covers
+/// both a dropped connection and a full disk, so it answers `false` here: read the
+/// `retryable` field of the envelope, or [`crate::errors::SshCliError::is_retryable`].
 #[must_use]
 pub fn exit_code_is_retryable(code: i32) -> bool {
-    code == exit_codes::EX_IOERR
+    code == exit_codes::EX_UNAVAILABLE
 }
 
 /// Prefer operator-hinted wait when present; otherwise full-jitter formula.
@@ -249,8 +250,9 @@ mod tests {
     }
 
     #[test]
-    fn only_ioerr_exit_is_retryable() {
-        assert!(exit_code_is_retryable(exit_codes::EX_IOERR));
+    fn only_unavailable_exit_is_retryable_by_itself() {
+        assert!(exit_code_is_retryable(exit_codes::EX_UNAVAILABLE));
+        assert!(!exit_code_is_retryable(exit_codes::EX_IOERR));
         assert!(!exit_code_is_retryable(exit_codes::EX_OK));
         assert!(!exit_code_is_retryable(exit_codes::EX_USAGE));
         assert!(!exit_code_is_retryable(exit_codes::EX_DATAERR));

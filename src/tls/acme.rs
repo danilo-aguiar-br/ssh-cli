@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
-//! ACME (RFC 8555) via `instant-acme` — DNS-01, XDG storage, agent two-step flow.
+//! ACME (RFC 8555) via `instant-acme` — accounts, orders and status; DNS-01, XDG storage.
 //!
 //! ## Agent-friendly flow
 //!
@@ -8,13 +8,13 @@
 //!    Creates order, prints TXT challenge JSON, persists `order_url` under XDG.
 //! 2. Operator sets `_acme-challenge.example.com` TXT to the printed value.
 //! 3. `tls acme complete --domain example.com`  
-//!    Resumes the **same** order via URL, `set_ready`, finalize, writes PEMs (0o600).
+//!    Resumes the **same** order via URL and installs the certificate (`acme_order`).
 
 use std::path::Path;
 
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
-    NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    NewAccount, NewOrder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,7 +58,7 @@ impl AcmeDirectory {
             Self::Production => LetsEncrypt::Production.url(),
             Self::Staging => LetsEncrypt::Staging.url(),
         };
-        HttpsUrl::try_new(raw).map_err(|e| SshCliError::tls_msg(format!("ACME directory URL: {e}")))
+        Ok(HttpsUrl::try_new(raw)?)
     }
 
     fn label(self) -> &'static str {
@@ -78,9 +78,9 @@ pub struct PendingOrder {
     pub directory: String,
     /// ACME order URL (required to resume the same challenge token).
     pub order_url: AcmeOrderUrl,
-    /// DNS TXT name (`_acme-challenge.<domain>`).
+    /// DNS TXT name (`_acme-challenge.<domain>`); empty when the CA asks for no challenge.
     pub dns_name: String,
-    /// DNS TXT value for the challenge.
+    /// DNS TXT value for the challenge; empty when the CA asks for no challenge.
     pub dns_value: String,
     /// RFC 3339 UTC when the challenge was printed.
     pub created_at: Rfc3339Utc,
@@ -171,21 +171,14 @@ pub async fn create_account(
         .await
         .map_err(|e| map_acme_error("ACME create account", e))?;
 
-    let json = serde_json::to_vec_pretty(&credentials)
-        .map_err(|e| SshCliError::tls_msg(format!("serialize ACME credentials: {e}")))?;
-    write_secret_file(&path, &json)?;
+    write_secret_file(&path, &serde_json::to_vec_pretty(&credentials)?)?;
 
     let meta_path = path.with_extension("meta.json");
     let meta = serde_json::json!({
         "directory": directory.label(),
         "created_at": Rfc3339Utc::now().to_rfc3339(),
     });
-    write_secret_file(
-        &meta_path,
-        serde_json::to_vec_pretty(&meta)
-            .map_err(|e| SshCliError::tls_msg(format!("meta: {e}")))?
-            .as_slice(),
-    )?;
+    write_secret_file(&meta_path, &serde_json::to_vec_pretty(&meta)?)?;
 
     Ok(AccountStatus {
         present: true,
@@ -211,7 +204,14 @@ pub fn load_account_status(config_override: Option<&Path>) -> SshCliResult<Accou
     })
 }
 
-async fn load_account(config_override: Option<&Path>) -> SshCliResult<Account> {
+/// Restores the stored account, which also decides which ACME server is used.
+///
+/// `wanted` is the server the caller asked for. It is compared before any request, so
+/// `--staging` never places an order with a production account.
+pub(super) async fn load_account(
+    config_override: Option<&Path>,
+    wanted: Option<AcmeDirectory>,
+) -> SshCliResult<Account> {
     ensure_provider()?;
     let path = acme_account_path(config_override)?;
     if !path.is_file() {
@@ -220,10 +220,40 @@ async fn load_account(config_override: Option<&Path>) -> SshCliResult<Account> {
             path.display()
         )));
     }
-    let data = std::fs::read_to_string(&path)
-        .map_err(|e| SshCliError::tls_msg(format!("read account: {e}")))?;
-    let credentials: AccountCredentials = serde_json::from_str(&data)
-        .map_err(|e| SshCliError::tls_msg(format!("parse account credentials: {e}")))?;
+    let data =
+        std::fs::read_to_string(&path).map_err(|e| SshCliError::Io(e).at_path("read", &path))?;
+    let replace_it = |reason: String| {
+        let staging = if wanted == Some(AcmeDirectory::Staging) {
+            " --staging"
+        } else {
+            ""
+        };
+        SshCliError::InvalidArgument(format!(
+            "ACME account {} {reason}; run `ssh-cli tls acme account create --force{staging} \
+             --contact mailto:you@example.com`",
+            path.display()
+        ))
+    };
+    // Position only: the text of the error may quote the file, which holds the account key.
+    let malformed = |e: serde_json::Error| {
+        replace_it(format!(
+            "is not valid (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    };
+    if let Some(wanted) = wanted {
+        let account: serde_json::Value = serde_json::from_str(&data).map_err(malformed)?;
+        let saved = account.get("directory").and_then(serde_json::Value::as_str);
+        let url = wanted.url()?;
+        if saved != Some(url.as_str()) {
+            return Err(replace_it(format!(
+                "belongs to {}, not to {url}",
+                saved.unwrap_or("a server that was not recorded")
+            )));
+        }
+    }
+    let credentials: AccountCredentials = serde_json::from_str(&data).map_err(malformed)?;
     Account::builder()
         .map_err(|e| map_acme_error("ACME account builder", e))?
         .from_credentials(credentials)
@@ -233,23 +263,29 @@ async fn load_account(config_override: Option<&Path>) -> SshCliResult<Account> {
 
 /// Starts DNS-01 order and returns challenge details (does **not** wait for DNS).
 ///
+/// The CA may reuse a validation that is still good and ask for no challenge. The order is
+/// stored all the same, with empty DNS fields, and [`super::acme_complete`] finishes it.
+///
 /// # Errors
-/// Returns an error when no stored account can be loaded, the ACME server rejects the order
-/// or its authorization lookup, or the pending order cannot be stored.
+/// Returns [`SshCliError::InvalidArgument`] when the domain is not valid or the stored
+/// account belongs to another server, and an error when no stored account can be loaded, the
+/// ACME server rejects the order or its authorization lookup, or the pending order cannot be
+/// stored.
 pub async fn acme_issue_print_challenge(
     config_override: Option<&Path>,
     domain: &str,
     directory: AcmeDirectory,
 ) -> SshCliResult<PendingOrder> {
-    let account = load_account(config_override).await?;
+    // Resolved first: a domain this store refuses must not cost an order at the CA.
+    let dir = acme_domain_dir(config_override, domain)?;
+    let account = load_account(config_override, Some(directory)).await?;
     let identifiers = vec![Identifier::Dns(domain.to_owned())];
     let mut order = account
         .new_order(&NewOrder::new(identifiers.as_slice()))
         .await
         .map_err(|e| map_acme_error("ACME new_order", e))?;
 
-    let order_url = AcmeOrderUrl::try_new(order.url())
-        .map_err(|e| SshCliError::tls_msg(format!("ACME order URL: {e}")))?;
+    let order_url = AcmeOrderUrl::try_new(order.url())?;
     let mut dns_name = String::new();
     let mut dns_value = String::new();
 
@@ -272,12 +308,6 @@ pub async fn acme_issue_print_challenge(
         dns_value = challenge.key_authorization().dns_value();
     }
 
-    if dns_value.is_empty() {
-        return Err(SshCliError::InvalidArgument(
-            "ACME order had no pending DNS-01 challenge".into(),
-        ));
-    }
-
     let pending = PendingOrder {
         domain: domain.to_owned(),
         directory: directory.label().to_owned(),
@@ -287,100 +317,12 @@ pub async fn acme_issue_print_challenge(
         created_at: Rfc3339Utc::now(),
     };
 
-    let dir = acme_domain_dir(config_override, domain)?;
-    ensure_dir(&dir)?;
-    let order_path = order_json_path(&dir);
-    let bytes = serde_json::to_vec_pretty(&pending)
-        .map_err(|e| SshCliError::tls_msg(format!("serialize pending order: {e}")))?;
-    write_secret_file(&order_path, &bytes)?;
+    write_secret_file(
+        &order_json_path(&dir),
+        &serde_json::to_vec_pretty(&pending)?,
+    )?;
 
     Ok(pending)
-}
-
-/// Completes ACME after DNS TXT is published: resume order → `set_ready` → finalize.
-///
-/// # Errors
-/// Returns `SshCliError::FileNotFound` when no pending order exists for `domain`, and an error
-/// when the ACME server rejects the order or the certificate cannot be stored.
-pub async fn acme_complete(
-    config_override: Option<&Path>,
-    domain: &str,
-) -> SshCliResult<DomainCertStatus> {
-    let dir = acme_domain_dir(config_override, domain)?;
-    let pending_path = order_json_path(&dir);
-    if !pending_path.is_file() {
-        return Err(SshCliError::FileNotFound(format!(
-            "no pending ACME order for {domain}; run `tls acme issue --domain {domain} --print-challenge` first"
-        )));
-    }
-
-    let data = std::fs::read_to_string(&pending_path)
-        .map_err(|e| SshCliError::tls_msg(format!("read pending order: {e}")))?;
-    let pending: PendingOrder = serde_json::from_str(&data)
-        .map_err(|e| SshCliError::tls_msg(format!("parse pending order: {e}")))?;
-
-    let account = load_account(config_override).await?;
-    let mut order = account
-        .order(pending.order_url.to_string_owned())
-        .await
-        .map_err(|e| map_acme_error("ACME resume order", e))?;
-
-    let mut authorizations = order.authorizations();
-    while let Some(result) = authorizations.next().await {
-        let mut authz = result.map_err(|e| map_acme_error("ACME authz", e))?;
-        match authz.status {
-            AuthorizationStatus::Pending => {}
-            AuthorizationStatus::Valid => continue,
-            other => {
-                return Err(SshCliError::InvalidArgument(format!(
-                    "unexpected ACME authorization status: {other:?}"
-                )));
-            }
-        }
-        let mut challenge = authz
-            .challenge(ChallengeType::Dns01)
-            .ok_or_else(|| SshCliError::InvalidArgument("no DNS-01 challenge".into()))?;
-        challenge
-            .set_ready()
-            .await
-            .map_err(|e| map_acme_error("ACME set_ready", e))?;
-    }
-
-    let status = order
-        .poll_ready(&RetryPolicy::default())
-        .await
-        .map_err(|e| map_acme_error("ACME poll_ready", e))?;
-    if status != OrderStatus::Ready {
-        return Err(SshCliError::InvalidArgument(format!(
-            "ACME order not ready (status={status:?}); verify DNS TXT {} = {}",
-            pending.dns_name, pending.dns_value
-        )));
-    }
-
-    let private_key_pem = order
-        .finalize()
-        .await
-        .map_err(|e| map_acme_error("ACME finalize", e))?;
-    let cert_chain_pem = order
-        .poll_certificate(&RetryPolicy::default())
-        .await
-        .map_err(|e| map_acme_error("ACME poll_certificate", e))?;
-
-    ensure_dir(&dir)?;
-    let cert_path = cert_pem_path(&dir);
-    let key_path = key_pem_path(&dir);
-    write_secret_file(&cert_path, cert_chain_pem.as_bytes())?;
-    write_secret_file(&key_path, private_key_pem.as_bytes())?;
-    let _ = std::fs::remove_file(pending_path);
-
-    Ok(DomainCertStatus {
-        domain: domain.to_owned(),
-        has_cert: true,
-        has_key: true,
-        has_pending_order: false,
-        cert_path: Some(cert_path.display().to_string()),
-        key_path: Some(key_path.display().to_string()),
-    })
 }
 
 /// Status for one domain or all under ACME dir.
@@ -410,10 +352,9 @@ pub fn acme_list(config_override: Option<&Path>) -> SshCliResult<Vec<DomainCertS
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for entry in
-        std::fs::read_dir(&root).map_err(|e| SshCliError::tls_msg(format!("list acme: {e}")))?
-    {
-        let entry = entry.map_err(|e| SshCliError::tls_msg(format!("list acme entry: {e}")))?;
+    let unreadable = |e| SshCliError::Io(e).at_path("list", &root);
+    for entry in std::fs::read_dir(&root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
@@ -425,7 +366,10 @@ pub fn acme_list(config_override: Option<&Path>) -> SshCliResult<Vec<DomainCertS
     Ok(out)
 }
 
-fn domain_status(config_override: Option<&Path>, domain: &str) -> SshCliResult<DomainCertStatus> {
+pub(super) fn domain_status(
+    config_override: Option<&Path>,
+    domain: &str,
+) -> SshCliResult<DomainCertStatus> {
     let dir = acme_domain_dir(config_override, domain)?;
     let cert = cert_pem_path(&dir);
     let key = key_pem_path(&dir);

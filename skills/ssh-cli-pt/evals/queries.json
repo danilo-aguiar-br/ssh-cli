@@ -42,6 +42,14 @@
       "should_trigger": true
     },
     {
+      "query": "olhe o log do nginx no meu servidor e me diga por que o site caiu",
+      "should_trigger": true
+    },
+    {
+      "query": "envie este arquivo de backup para as três máquinas e veja o espaço livre em disco de cada uma",
+      "should_trigger": true
+    },
+    {
       "query": "escrever um componente react que busca clima de uma api pública",
       "should_trigger": false
     },

@@ -24,10 +24,11 @@ version = 2
 # A1b (auditoria 2026-10-21): RUSTSEC-2026-0381/0382/0383 (CVE-2026-111943) atingem
 # `emSign ECC Root CA - G3`, cuja chave privada das intermediárias eMudhra é pública
 # (Mozilla Bug 2083449). O pin mínimo agora vive no `Cargo.toml`
-# (`webpki-roots = "1.0.10"`) e no lock (`rustls-webpki 0.103.16`,
+# (`webpki-roots = "1.0.10"`) e no lock (`rustls-webpki 0.103.17`,
 # `webpki-root-certs 1.0.10`). O pin mínimo no manifesto existe para que um
 # `cargo update` genérico não devolva a árvore para a versão comprometida sem barulho.
 yanked = "deny"
+unmaintained = "all"
 # B2 (auditoria de 2026-10-21): a `keyring` 4.2.0 traz o store nativo do Linux por
 # `zbus-secret-service-keyring-store` 1.0.1, que fixa `secret-service` 5 e `zbus` 5.
 # O RUSTSEC-2026-0370/0371/0372 declara `zvariant`, `zbus_names` e `zvariant_derive`
@@ -99,10 +100,10 @@ skip = [
     # crypto-bigint / elliptic-curve resolve the newest RNG shim; aws-lc-rs the older.
     { crate = "getrandom@0.4.3", reason = "transitive: crypto-bigint via elliptic-curve" },
     { crate = "hashbrown@0.14.5", reason = "transitive: older indexmap consumers" },
-    # russh 0.65 dropped its `internal-russh-num-bigint` fork for num-bigint 0.5; the
+    # russh dropped its `internal-russh-num-bigint` fork for num-bigint 0.5; the
     # keyring Secret Service store still reaches num-bigint 0.4 through `num`, and
     # secret-service 5.2.0 / zbus-secret-service-keyring-store 1.0.1 are the newest.
-    { crate = "num-bigint@0.4.8", reason = "transitive: secret-service 5.2 via keyring 4 store; russh 0.65 uses 0.5" },
+    { crate = "num-bigint@0.4.8", reason = "transitive: secret-service 5.2 via keyring 4 store; russh 0.67 uses 0.5" },
     # ml-kem (post-quantum KEX in russh) pins the previous sha3 line.
     { crate = "sha3@0.11.0", reason = "transitive: ml-kem 0.3 via russh" },
     { crate = "syn@2.0.119", reason = "transitive: proc-macro deps not yet on syn 3" },

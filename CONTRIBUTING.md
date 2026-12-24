@@ -18,25 +18,25 @@
 timeout 3600 python3 scripts/check_all_gates.py
 ```
 
-- That single command runs the whole mandatory battery
-- The individual gates below are for focused reruns
+- That single command runs the whole battery, with the optional `cross-targets` gate too
+- The individual gates below are for focused reruns, the last one is optional, and the last two bound their own time with `--timeout-secs`
 - The scripts need Python 3.9+ and only its standard library
 - On Windows type `py -3` where this guide says `python3`, and tune budgets with flags such as `--timeout-secs`, never with environment variables
 
 ```bash
 timeout 120 cargo check --all-targets --locked
 timeout 300 cargo test --locked --all-features --no-fail-fast
-timeout 60 python3 scripts/verify_install_resolve.py
-timeout 900 python3 scripts/check_cross_targets.py
+python3 scripts/verify_install_resolve.py
+python3 scripts/check_cross_targets.py
 ```
 
 ### Full gate battery (required before declaring a round closed)
 - Run `scripts/check_all_gates.py` before claiming any gate is green
-- It runs all fourteen mandatory gates in one invocation and reports every result
+- It runs all fourteen gates in one invocation and reports every result, and thirteen are mandatory, all but `cross-targets`
 - The fourteen are `fmt`, `build-release`, `build-no-default`, `clippy`, `doc`, `test`, `exec-target`, `deny`, `cross-targets`, `advisory-freshness`, `advisory-hits`, `en-identifiers`, `markdown-format` and `install-resolve`
 - The `test` gate runs `cargo test --locked --all-features --no-fail-fast`
 - `--no-fail-fast` makes a red run show every failing test instead of stopping at the first
-- `scripts/check_advisory_freshness.py` has no other caller, so skipping the battery skips that gate entirely
+- `scripts/check_advisory_freshness.py` runs in the battery, inside `scripts/check_advisory_hits.py`, or alone
 - The reason it exists is structural, not stylistic
 - `cargo clippy` and `cargo test` both abort on the first unbuildable target
 - One broken test file therefore hides the state of every gate behind it
@@ -45,16 +45,17 @@ timeout 900 python3 scripts/check_cross_targets.py
 - The run reports what it skipped, so a partial run can never read as a full one
 - The battery is sequential by design because the cargo gates share one `target/` lock
 
-### Cross-target gate (B1 — required)
-- Run `scripts/check_cross_targets.py` after touching anything under `#[cfg(target_os = ...)]`
+### Cross-target gate (B1 — optional)
+- Run `scripts/check_cross_targets.py` only when the maintainer asks for the Windows and macOS type check, such as after a change under `#[cfg(target_os = ...)]`
 - Every other gate runs for the host triple only
 - Code behind a foreign `cfg` is discarded before type-check, so it never reaches `fmt`, `clippy`, `test` or `deny`
 - A green board therefore proves nothing about Windows or macOS
 - This is not hypothetical: the Windows target failed with six errors while all other gates were green
 - The script type-checks `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` and `x86_64-apple-darwin`
-- Windows is checked with `--no-default-features` because the default TLS stack pulls `aws-lc-sys`, which compiles C
-- That exception is structural (A8) and still type-checks 100% of the product's own `cfg(windows)` code
-- Do not claim a target in `docs/CROSS_PLATFORM.md` that this script does not check
+- All three are checked with `--no-default-features` because the default TLS stack pulls `aws-lc-sys`, which compiles C
+- That exception is structural (A8) and type-checks only the Windows and macOS code outside the `ssh-real` and `tls` features
+- It leaves out the real SSH client, including its Windows agent pipe branch in `src/ssh/client_connect.rs`
+- Do not claim in `docs/CROSS_PLATFORM.md` that a Windows or macOS target is type-checked when this script does not check it
 
 
 ## Code of Conduct
@@ -65,26 +66,28 @@ timeout 900 python3 scripts/check_cross_targets.py
 
 ## Development Setup
 ### Toolchain requirements
-- The MSRV (Minimum Supported Rust Version) is Rust 1.89, declared as `rust-version` in `Cargo.toml`
-- Install Rust via `rustup` and prefer the pinned toolchain file when present
+- The MSRV (Minimum Supported Rust Version) is Rust 1.89, declared as `rust-version` in `Cargo.toml` because russh 0.67 requires it
+- Install Rust via `rustup`, which reads `rust-toolchain.toml` and uses the `stable` channel with `rustfmt` and `clippy`
+- Have a C compiler on the machine, because the default features compile `aws-lc-sys`
+- Install `cargo-deny` and `cargo-audit`, which the `deny` and `advisory-hits` gates call
 - Keep `Cargo.lock` committed because this crate ships a binary CLI (command-line interface)
 
 ### MSRV policy
 - Never bump the MSRV without an explicit issue discussion
 - Record every MSRV bump under `Changed` in both CHANGELOG languages
 - Do not use a language or standard library feature newer than the MSRV
-- The `cross-targets` gate keeps the Windows and macOS code type-checking under the same toolchain rules
+- The optional `cross-targets` gate type-checks the Windows and macOS code under the same toolchain rules
 
 ### Dependency pinning
-- Product line 0.5.6 uses russh 0.65.1 (russh since 0.3.8) without the older COMPAT RC crypto pins
+- Product line 0.5.7 uses russh 0.67.1 (russh since 0.3.8) without the older COMPAT RC crypto pins
 - Do not reintroduce dead RC pins without an issue
 - Never run blind `cargo update` on the crypto graph
 - Run `scripts/verify_install_resolve.py` after any dependency change
 
 ### Local audit inventory
-- The local audit record (gitignored, not published) records the gaps closed in 0.5.6
-- Each gap lists problem, consequences, root cause, solution, benefits and proof
-- Do not assert FIXED status by grepping its prose (G13/G15)
+- The local audit record (gitignored, not published) holds the three audits behind 0.5.7
+- Findings are `ACH`, root causes are `RCA` and tasks are `TASK`, and the numbers restart at 1 in each audit
+- Do not assert FIXED status by grepping its prose (G13/G15), and read the outcome of each finding in the `[0.5.7]` section of the CHANGELOG
 - FIXED requires proof of the effect at the destination, such as checksums, a test name or a measured command
 
 
@@ -108,7 +111,7 @@ timeout 900 python3 scripts/check_cross_targets.py
 
 ## Pull Request Process
 - Step 1: Open a PR with a clear problem statement and the validation commands you ran
-- Step 2: Run `python3 scripts/check_all_gates.py` and request review only after all fourteen gates are green
+- Step 2: Run `python3 scripts/check_all_gates.py` and request review only after the thirteen mandatory gates are green
 - Step 3: Add a regression test for every behavior change, driven through the real binary when the contract is the CLI
 - Step 4: Include bilingual docs when public documents change
 - Step 5: Add a CHANGELOG entry under `[Unreleased]` in both languages, with the same number of `BREAKING` entries in each

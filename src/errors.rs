@@ -16,10 +16,20 @@
 
 use thiserror::Error;
 
+mod batch;
+pub mod exit_codes;
+mod layer;
 mod service;
 mod suggestion;
+mod tls_refusal;
+mod transient_io;
 
+pub use batch::{finish_batch, HostVerdict};
 pub use service::UnavailableService;
+pub use tls_refusal::is_tls_refusal;
+pub use transient_io::{
+    anyhow_is_broken_pipe, io_error_is_retryable, io_error_is_transient_network, is_broken_pipe,
+};
 
 /// Shared source box for layered errors (Send + Sync for fan-out tasks).
 pub type ErrorSource = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -124,6 +134,19 @@ pub enum SshCliError {
         stderr: String,
     },
 
+    /// The server answered and refused the operation; repeating it changes nothing.
+    #[error("remote server refused the operation: {0}")]
+    RemoteRefused(String),
+
+    /// An upload that stopped once the server may have touched its file. Everything but
+    /// the text comes from the cause.
+    #[error("{0}; the file on the server may already have changed")]
+    UploadUnfinished(#[source] Box<SshCliError>),
+
+    /// The server closed the channel without saying how the command ended.
+    #[error("remote command ended without an exit status")]
+    ExitStatusMissing,
+
     /// VPS name not found in the registry.
     #[error("vps '{0}' not found in registry")]
     VpsNotFound(String),
@@ -192,6 +215,13 @@ pub enum SshCliError {
     #[error("timeout exceeded after {0}ms")]
     Timeout(u64),
 
+    /// Stopped by SIGINT, SIGTERM or SIGHUP before the operation finished.
+    ///
+    /// Exits 130 on its own, but the code of the signal actually received wins in
+    /// `resolve_exit_code`, so SIGTERM still ends as 143 and SIGHUP as 129.
+    #[error("{}", crate::constants::OPERATION_CANCELLED_MSG)]
+    Cancelled,
+
     /// XDG config directory unavailable.
     #[error("configuration directory unavailable")]
     XdgDirectory,
@@ -225,108 +255,6 @@ pub enum SshCliError {
     /// Uncategorized error — last resort (prefer typed variants).
     #[error("error: {0}")]
     Generic(String),
-}
-
-/// Process exit codes aligned with sysexits.h and Unix signal conventions.
-///
-/// # Examples
-///
-/// ```
-/// use ssh_cli::errors::exit_codes;
-///
-/// assert_eq!(exit_codes::EX_OK, 0);
-/// assert_eq!(exit_codes::EX_PIPE, 141);
-/// assert_eq!(exit_codes::EX_SIGINT, 130);
-/// assert_eq!(exit_codes::EX_SIGTERM, 143);
-/// assert_eq!(exit_codes::EX_NOPERM, 77);
-/// ```
-pub mod exit_codes {
-    /// Success.
-    pub const EX_OK: i32 = 0;
-    /// Generic domain failure.
-    pub const EX_GENERAL: i32 = 1;
-    /// Incorrect CLI usage.
-    pub const EX_USAGE: i32 = 64;
-    /// Invalid input data.
-    pub const EX_DATAERR: i32 = 65;
-    /// Input not found.
-    pub const EX_NOINPUT: i32 = 66;
-    /// A required host service is unavailable (OS keyring, secret service).
-    ///
-    /// G-ERR-R01: these failures used to exit [`EX_DATAERR`], which told an agent the
-    /// *input* was malformed and that retrying was pointless. A locked keyring is the
-    /// opposite: the argv is fine and the very same invocation succeeds once the
-    /// service is up, so it is classified transient.
-    pub const EX_UNAVAILABLE: i32 = 69;
-    /// Internal software failure with no user-fixable input (CSPRNG unavailable).
-    ///
-    /// G-ERR-R01: distinct from [`EX_UNAVAILABLE`] because waiting does not help —
-    /// nothing the caller can change makes the next attempt succeed.
-    pub const EX_SOFTWARE: i32 = 70;
-    /// Cannot create output.
-    pub const EX_CANTCREAT: i32 = 73;
-    /// I/O error.
-    pub const EX_IOERR: i32 = 74;
-    /// Permission denied.
-    pub const EX_NOPERM: i32 = 77;
-    /// Terminated by SIGINT (Ctrl+C).
-    pub const EX_SIGINT: i32 = 130;
-    /// Broken pipe on stdout/stderr (128 + SIGPIPE=13) — agent/pipe consumers closed early.
-    pub const EX_PIPE: i32 = 141;
-    /// Terminated by SIGTERM.
-    pub const EX_SIGTERM: i32 = 143;
-
-    // Compile-time invariants for sysexits-aligned codes.
-    const _: () = assert!(EX_OK == 0);
-    const _: () = assert!(EX_USAGE == 64);
-    const _: () = assert!(EX_UNAVAILABLE == 69);
-    const _: () = assert!(EX_SOFTWARE == 70);
-    const _: () = assert!(EX_PIPE == 141);
-    const _: () = assert!(EX_SIGINT == 130);
-    const _: () = assert!(EX_SIGTERM == 143);
-}
-
-/// Returns true when `err` is a broken-pipe condition (EPIPE / SIGPIPE path).
-///
-/// # Examples
-///
-/// ```
-/// use ssh_cli::errors::is_broken_pipe;
-/// use std::io::{Error, ErrorKind};
-///
-/// assert!(is_broken_pipe(&Error::new(ErrorKind::BrokenPipe, "pipe")));
-/// assert!(!is_broken_pipe(&Error::new(ErrorKind::Other, "x")));
-/// ```
-#[must_use]
-pub fn is_broken_pipe(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::BrokenPipe
-}
-
-/// Walks `anyhow` / nested sources looking for a broken-pipe I/O error.
-#[must_use]
-pub fn anyhow_is_broken_pipe(err: &anyhow::Error) -> bool {
-    if let Some(ioe) = err.downcast_ref::<std::io::Error>() {
-        if is_broken_pipe(ioe) {
-            return true;
-        }
-    }
-    if let Some(SshCliError::Io(ioe)) = err.downcast_ref::<SshCliError>() {
-        return is_broken_pipe(ioe);
-    }
-    // Nested chain (e.g. anyhow context wrappers).
-    for cause in err.chain() {
-        if let Some(ioe) = cause.downcast_ref::<std::io::Error>() {
-            if is_broken_pipe(ioe) {
-                return true;
-            }
-        }
-        if let Some(SshCliError::Io(ioe)) = cause.downcast_ref::<SshCliError>() {
-            if is_broken_pipe(ioe) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// High-level error class for agent retry policy (Rules Rust — retry/backoff).
@@ -376,7 +304,7 @@ pub enum RetryKind {
     PermanentAuth,
     /// Validation / not-found / schema — fix inputs.
     PermanentClient,
-    /// Remote command non-zero — not a transport retry.
+    /// The server ran or refused the operation — not a transport retry.
     PermanentRemoteCommand,
     /// SIGINT/SIGTERM/EPIPE.
     Cancelled,
@@ -467,6 +395,9 @@ impl SshCliError {
             Self::ChannelFailed { .. } => "channel_failed",
             Self::SshTimeout(_) => "ssh_timeout",
             Self::CommandFailed { .. } => "command_failed",
+            Self::RemoteRefused(_) => "remote_refused",
+            Self::UploadUnfinished(cause) => cause.error_code(),
+            Self::ExitStatusMissing => "exit_status_missing",
             Self::VpsNotFound(_) => "vps_not_found",
             Self::NoActiveVps => "no_active_vps",
             Self::VpsDuplicate(_) => "vps_duplicate",
@@ -478,6 +409,7 @@ impl SshCliError {
             Self::Unavailable { .. } => "unavailable",
             Self::Software { .. } => "software",
             Self::Timeout(_) => "timeout",
+            Self::Cancelled => "cancelled",
             Self::XdgDirectory => "xdg_directory",
             Self::SchemaIncompatible { .. } => "schema_incompatible",
             Self::PartialFailure { .. } => "partial_failure",
@@ -508,6 +440,8 @@ impl SshCliError {
             Self::ChannelFailed { .. } => exit_codes::EX_IOERR,
             Self::SshTimeout(_) => exit_codes::EX_IOERR,
             Self::CommandFailed { .. } => exit_codes::EX_GENERAL,
+            Self::RemoteRefused(_) | Self::ExitStatusMissing => exit_codes::EX_IOERR,
+            Self::UploadUnfinished(cause) => cause.exit_code(),
             Self::VpsNotFound(_) => exit_codes::EX_NOINPUT,
             Self::NoActiveVps => exit_codes::EX_NOINPUT,
             Self::VpsDuplicate(_) => exit_codes::EX_USAGE,
@@ -519,6 +453,7 @@ impl SshCliError {
             Self::Unavailable { .. } => exit_codes::EX_UNAVAILABLE,
             Self::Software { .. } => exit_codes::EX_SOFTWARE,
             Self::Timeout(_) => exit_codes::EX_IOERR,
+            Self::Cancelled => exit_codes::EX_SIGINT,
             Self::XdgDirectory => exit_codes::EX_CANTCREAT,
             Self::SchemaIncompatible { .. } => exit_codes::EX_DATAERR,
             // Partial fan-out is not a data error: EX_DATAERR (65) is reserved for
@@ -533,8 +468,9 @@ impl SshCliError {
     pub fn retry_kind(&self) -> RetryKind {
         match self {
             Self::Io(e) if is_broken_pipe(e) => RetryKind::Cancelled,
-            // Non-pipe I/O maps to exit 74 — agent may re-invoke (same as transport).
-            Self::Io(_) => RetryKind::TransientNetwork,
+            // Exit 74 covers both, so only the cause tells a busy port from a full disk.
+            Self::Io(e) if io_error_is_retryable(e) => RetryKind::TransientNetwork,
+            Self::Io(_) => RetryKind::PermanentClient,
             Self::Json(_) | Self::TomlDe(_) | Self::TomlSer(_) | Self::Config(_) => {
                 RetryKind::PermanentClient
             }
@@ -543,6 +479,10 @@ impl SshCliError {
             Self::SshAuthentication(_)
             | Self::AuthenticationFailed
             | Self::HostKeyChanged { .. } => RetryKind::PermanentAuth,
+            Self::Tls {
+                source: Some(cause),
+                ..
+            } if is_tls_refusal(cause.as_ref()) => RetryKind::PermanentClient,
             Self::ConnectionFailed(_) | Self::Tls { .. } => RetryKind::TransientNetwork,
             // G-ERR-R01: a keyring that is locked, not yet started, or momentarily
             // busy answers the *same* argv successfully a moment later. This is the
@@ -567,8 +507,12 @@ impl SshCliError {
             // Never blind-retry a batch: the hosts that succeeded would run twice.
             Self::PartialFailure { .. } => RetryKind::NotRetryable,
             Self::ChannelFailed { .. } => RetryKind::TransientSsh,
+            Self::UploadUnfinished(cause) => cause.retry_kind(),
             Self::SshTimeout(_) | Self::Timeout(_) => RetryKind::TransientTimeout,
-            Self::CommandFailed { .. } => RetryKind::PermanentRemoteCommand,
+            Self::Cancelled => RetryKind::Cancelled,
+            Self::CommandFailed { .. } | Self::RemoteRefused(_) | Self::ExitStatusMissing => {
+                RetryKind::PermanentRemoteCommand
+            }
         }
     }
 
@@ -608,51 +552,6 @@ impl SshCliError {
         }
     }
 
-    /// Stack layer for diagnostics.
-    #[must_use]
-    pub fn layer(&self) -> ErrorLayer {
-        match self {
-            Self::Io(e) if is_broken_pipe(e) => ErrorLayer::Io,
-            Self::Io(e) if io_error_is_transient_network(e) => ErrorLayer::Network,
-            Self::Io(_) => ErrorLayer::Io,
-            Self::ConnectionFailed(_) | Self::Timeout(_) | Self::Tls { .. } => ErrorLayer::Network,
-            Self::SshConnection(_) | Self::ChannelFailed { .. } | Self::SshTimeout(_) => {
-                ErrorLayer::Ssh
-            }
-            Self::SshAuthentication(_)
-            | Self::AuthenticationFailed
-            | Self::HostKeyChanged { .. }
-            | Self::SudoDisabled
-            | Self::Crypto { .. }
-            // Keyring failures are credential-material failures, not application ones.
-            | Self::Unavailable {
-                service: UnavailableService::Keyring,
-            } => ErrorLayer::Auth,
-            // The registry lock is a local file, so contention is an I/O condition.
-            Self::Unavailable {
-                service: UnavailableService::ConfigLock,
-            } => ErrorLayer::Io,
-            Self::Json(_)
-            | Self::TomlDe(_)
-            | Self::TomlSer(_)
-            | Self::Domain(_)
-            | Self::CommandTooLong { .. }
-            | Self::SuPasswordMissing
-            | Self::CommandFailed { .. }
-            | Self::VpsNotFound(_)
-            | Self::NoActiveVps
-            | Self::VpsDuplicate(_)
-            | Self::FileNotFound(_)
-            | Self::InvalidArgument(_)
-            | Self::Config(_)
-            | Self::Software { .. }
-            | Self::XdgDirectory
-            | Self::SchemaIncompatible { .. }
-            | Self::PartialFailure { .. }
-            | Self::Generic(_) => ErrorLayer::Application,
-        }
-    }
-
     /// Optional cool-down hint (SSH has no HTTP Retry-After; always `None`).
     #[must_use]
     pub fn retry_after(&self) -> Option<std::time::Duration> {
@@ -661,61 +560,8 @@ impl SshCliError {
     }
 }
 
-/// Classifies `std::io::Error` kinds that are typically transient on the network path.
-#[must_use]
-pub fn io_error_is_transient_network(err: &std::io::Error) -> bool {
-    use std::io::ErrorKind;
-    matches!(
-        err.kind(),
-        ErrorKind::ConnectionRefused
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected
-            | ErrorKind::AddrNotAvailable
-            | ErrorKind::TimedOut
-            | ErrorKind::Interrupted
-            | ErrorKind::WouldBlock
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::HostUnreachable
-    )
-}
-
 /// Result alias using [`SshCliError`].
 pub type SshCliResult<T> = std::result::Result<T, SshCliError>;
-
-/// Turns a multi-host fan-out tally into the batch outcome.
-///
-/// Single source for the "N of M failed" verdict. The same eight-line block used to
-/// be copy-pasted across the SCP, SFTP, exec and health-check batch paths, each one
-/// building a [`SshCliError::Config`] (exit 65) by hand — so a partial fan-out was
-/// indistinguishable from corrupt TOML. Callers now report the tally and let this
-/// decide.
-///
-/// `total` must count **every** target the caller was asked to reach, including ones
-/// skipped by `--fail-fast`; otherwise the ratio understates the work not done.
-///
-/// # Errors
-/// [`SshCliError::PartialFailure`] when `failed > 0`.
-///
-/// # Examples
-///
-/// ```
-/// use ssh_cli::errors::{finish_batch, SshCliError};
-///
-/// assert!(finish_batch(0, 10, "exec").is_ok());
-///
-/// let err = finish_batch(3, 10, "exec").unwrap_err();
-/// assert_eq!(err.exit_code(), ssh_cli::errors::exit_codes::EX_GENERAL);
-/// assert_eq!(err.error_code(), "partial_failure");
-/// assert!(matches!(err, SshCliError::PartialFailure { failed: 3, total: 10, .. }));
-/// ```
-pub fn finish_batch(failed: usize, total: usize, op: &'static str) -> SshCliResult<()> {
-    if failed == 0 {
-        return Ok(());
-    }
-    Err(SshCliError::PartialFailure { failed, total, op })
-}
 
 #[cfg(test)]
 #[path = "errors_tests.rs"]

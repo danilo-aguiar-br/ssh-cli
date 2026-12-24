@@ -71,21 +71,26 @@ fn g_sftp_02_open_subsystem_and_session() {
 
 #[test]
 fn g_sftp_11_no_full_buffer_bulk_read_write() {
-    let s = read("src/ssh/sftp_session.rs");
-    // Bulk path must stream via File AsyncRead/Write — not SftpSession::read/write whole file.
-    assert!(
-        !s.contains("sftp.read(") && !s.contains(".read(remote") && !s.contains(".read(path"),
-        "G-SFTP-11: must not call SftpSession::read for bulk"
-    );
-    // Allow comments mentioning write; forbid path-level sftp.write( bulk API
-    assert!(
-        !s.contains("sftp.write(") && !s.contains(".write(path"),
-        "G-SFTP-11: must not call SftpSession::write for bulk"
-    );
-    assert!(
-        s.contains("SFTP_IO_CHUNK") || s.contains("write_all"),
-        "G-SFTP-11: stream chunk path required"
-    );
+    // Downloads live in the first file, uploads in the second.
+    for rel in ["src/ssh/sftp_session.rs", "src/ssh/sftp_upload.rs"] {
+        let s = read(rel);
+        // Bulk path must stream via File AsyncRead/Write — not SftpSession::read/write whole file.
+        assert!(
+            !s.contains("session.read(")
+                && !s.contains(".read(remote")
+                && !s.contains(".read(path"),
+            "G-SFTP-11: {rel} must not call SftpSession::read for bulk"
+        );
+        // Allow comments mentioning write; forbid the path-level write( bulk API
+        assert!(
+            !s.contains("session.write(") && !s.contains(".write(path"),
+            "G-SFTP-11: {rel} must not call SftpSession::write for bulk"
+        );
+        assert!(
+            s.contains("vec![0_u8; SFTP_IO_CHUNK]") && s.contains(".write_all(&buf[..n])"),
+            "G-SFTP-11: {rel} must stream in chunks"
+        );
+    }
 }
 
 #[test]
@@ -142,19 +147,24 @@ fn g_sftp_06_16_path_safety_module() {
 
 #[test]
 fn g_sftp_r01_tree_uses_entry_name_and_local_under() {
-    let s = read("src/ssh/sftp_session.rs");
+    let tree = read("src/ssh/sftp_tree.rs");
     assert!(
-        s.contains("validate_entry_name") && s.contains("ensure_local_under"),
+        tree.contains("validate_listed_name(&name)?")
+            && tree.contains("ensure_local_under(local_root"),
         "G-SFTP-R01/R02: download tree must validate entry names and local root"
     );
+    let s = read("src/ssh/sftp_session.rs");
     assert!(
         s.contains("under_timeout"),
         "G-SFTP-R05: under_timeout helper required"
     );
-    // Partial cleanup on any download error (not only cancel).
-    // Both operands were the same string, so the `||` added nothing.
+    // Partial cleanup on any download that stops midway (not only cancel): the guard
+    // that SCP shares removes the file on drop.
+    let partial = read("src/ssh/partial_file.rs");
     assert!(
-        s.contains("remove_file(&partial)"),
+        s.contains("PartialGuard::create")
+            && partial.contains("impl Drop for PartialGuard")
+            && partial.contains("remove_file(&self.0)"),
         "G-SFTP-R04: partial cleanup path required"
     );
 }
@@ -206,8 +216,8 @@ fn g_sftp_r13_fallback_basename_constant() {
 
 #[test]
 fn g_sftp_r06_upload_tree_no_follow_root() {
-    let s = read("src/ssh/sftp_session.rs");
-    // upload_tree_rec must use symlink_metadata (not bare metadata) for no-follow.
+    let s = read("src/ssh/sftp_tree.rs");
+    // The upload tree must use symlink_metadata (not bare metadata) for no-follow.
     // The first two operands were the same string and the third — a bare count
     // of any `symlink_metadata` mention — passed even with the root call gone.
     assert!(
@@ -234,8 +244,8 @@ fn g_sftp_09_schemas_exist() {
 fn g_sftp_10_set_timeout_aligned() {
     let s = read("src/ssh/sftp_session.rs");
     assert!(
-        s.contains("set_timeout") && s.contains("sftp_timeout_secs"),
-        "G-SFTP-10: set_timeout from product timeout_ms required"
+        s.contains("request_timeout_secs: sftp_timeout_secs(timeout_ms)"),
+        "G-SFTP-10: the request timeout must come from the product timeout_ms"
     );
 }
 

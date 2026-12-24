@@ -314,8 +314,8 @@ fn doctor_does_not_panic_on_an_unreadable_stored_name() {
 ///
 /// Derived with `rg -c create_dir_all src`. Every entry creates a directory that is
 /// NOT the configuration directory, so it keeps the plain umask-default behaviour:
-/// - `scp/batch.rs`, `scp/multi_host.rs`, `sftp/batch.rs`, `sftp/dispatch.rs`,
-///   `ssh/sftp_session.rs`, `ssh/client_real_scp.rs`: local destination folders of
+/// - `scp/batch.rs`, `scp/multi_host.rs`, `sftp/batch.rs`, `ssh/sftp_session.rs`,
+///   `ssh/sftp_tree.rs`, `ssh/client_real_scp.rs`: local destination folders of
 ///   downloads, chosen by the user on the command line.
 ///
 /// `fs_perm.rs` is the one place that may create config directories and is exempt
@@ -324,9 +324,9 @@ const CREATE_DIR_ALL_ALLOWLIST: &[(&str, usize)] = &[
     ("scp/batch.rs", 1),
     ("scp/multi_host.rs", 2),
     ("sftp/batch.rs", 1),
-    ("sftp/dispatch.rs", 1),
     ("ssh/client_real_scp.rs", 1),
-    ("ssh/sftp_session.rs", 2),
+    ("ssh/sftp_session.rs", 1),
+    ("ssh/sftp_tree.rs", 1),
 ];
 
 /// The single module allowed to create configuration directories.

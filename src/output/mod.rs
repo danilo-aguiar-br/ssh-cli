@@ -14,14 +14,14 @@
 
 mod batch;
 mod emit;
+mod exec_batch;
 mod json;
 pub mod sanitize;
 mod text;
 
 pub use batch::{
-    build_tunnel_closed, build_tunnel_listening, print_exec_batch, print_health_batch,
-    print_scp_batch, print_transfer_json, print_tunnel_closed_json, print_tunnel_listening_json,
-    TunnelClosedInput,
+    build_tunnel_closed, build_tunnel_listening, print_health_batch, print_scp_batch,
+    print_transfer_json, print_tunnel_closed_json, print_tunnel_listening_json, TunnelClosedInput,
 };
 // A6: re-exported separately because the SFTP emitters only exist with `ssh-real`.
 // Folding them into the list above is what made `--no-default-features` fail here.
@@ -38,6 +38,7 @@ pub use emit::{
     write_line_fmt, write_line_to, write_line_to_fmt, write_lines, write_stderr_fmt,
     write_stderr_line, write_stderr_line_to, write_stderr_line_to_fmt,
 };
+pub use exec_batch::print_exec_batch;
 pub use json::{
     export_envelope_json, export_hosts_to_json, print_details_json, print_execution_output_json,
     print_health_check_json, print_list_json, record_to_masked_json,
@@ -135,6 +136,8 @@ mod tests {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 150,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         let result = write_line_fmt(format_args!(
             "stdout: {}, stderr: {}, exit: {:?}",
@@ -158,6 +161,8 @@ mod tests {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 0,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         let code_str = output
             .exit_code
@@ -184,6 +189,8 @@ mod tests {
             truncated_stdout: true,
             truncated_stderr: true,
             duration_ms: 100,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         assert!(output.truncated_stdout);
         assert!(output.truncated_stderr);
@@ -198,6 +205,8 @@ mod tests {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 0,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         let code_str = output
             .exit_code
@@ -319,6 +328,8 @@ mod tests {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 1000,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         assert_eq!(output.stdout, "comando executado");
         assert_eq!(output.stderr, "aviso harmless");
@@ -337,6 +348,8 @@ mod tests {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 50,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         assert!(output.stderr.is_empty());
     }
@@ -350,6 +363,8 @@ mod tests {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 5000,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         assert!(output.exit_code.is_none());
     }
@@ -363,6 +378,8 @@ mod tests {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 100,
+            stdout_raw: None,
+            stderr_raw: None,
         };
         print_execution_output_json(
             &output,

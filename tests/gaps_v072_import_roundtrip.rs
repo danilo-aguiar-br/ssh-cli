@@ -31,7 +31,20 @@ use tempfile::TempDir;
 const EX_USAGE: i32 = 64;
 
 /// Number of `pub` fields `VpsRecord` has when export, import and this file agree.
-const VPS_RECORD_FIELD_COUNT: usize = 22;
+const VPS_RECORD_FIELD_COUNT: usize = 23;
+
+/// Self-signed test CA. `--tls-ca` reads the certificate, so a placeholder is refused.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBajCCARCgAwIBAgIUVtSX4Wd5wfuQwp+bVhOA2mD7XgYwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPc3NoLWNsaSB0ZXN0IENBMCAXDTI2MTIyNDA5Mzk0MloYDzIx
+MjYxMTMwMDkzOTQyWjAaMRgwFgYDVQQDDA9zc2gtY2xpIHRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAREy6u9bV8sUj26hCfffge3R/KmHrYnPOYOBHzS
+sBbFoeh7H8V5f8g06VynRi5Xd2NvvGeYL7vABctB0YLT2f00ozIwMDAdBgNVHQ4E
+FgQUedTWuCvDO/4QIvhwWfX9eNx+/N0wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO
+PQQDAgNIADBFAiBFSEnLhwKJk56Daev03UF9vBMPeqhgcXSLzM9DOvIxgQIhAOoZ
+zK75y11ZAPjbmmA+i1XRvLa48qp6HbXrGNg6Vvh6
+-----END CERTIFICATE-----
+";
 
 /// Builds the environment every spawn shares: empty env, fresh config dir.
 fn base_env(tmp: &TempDir) -> Vec<(&'static str, std::ffi::OsString)> {
@@ -136,8 +149,11 @@ fn populate(tmp: &TempDir, fixtures: &std::path::Path) -> bool {
         "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
     )
     .expect("write client key");
+    let ca = fixtures.join("ca.pem");
+    std::fs::write(&ca, CA_PEM).expect("write CA");
     let cert = cert.to_str().expect("utf-8 path").to_owned();
     let client_key = client_key.to_str().expect("utf-8 path").to_owned();
+    let ca = ca.to_str().expect("utf-8 path").to_owned();
 
     ok_stdin(
         tmp,
@@ -173,6 +189,8 @@ fn populate(tmp: &TempDir, fixtures: &std::path::Path) -> bool {
             &cert,
             "--tls-client-key",
             &client_key,
+            "--tls-ca",
+            &ca,
             "--disable-sudo",
             "--timeout",
             "9000",
@@ -306,6 +324,7 @@ fn assert_source_is_fully_populated(hosts: &Value, with_key: bool) {
     assert_eq!(full["tls_sni"], "sni.example", "{full}");
     assert!(full["tls_client_cert"].is_string(), "{full}");
     assert!(full["tls_client_key"].is_string(), "{full}");
+    assert!(full["tls_ca"].is_string(), "{full}");
     if with_key {
         let keyed = &hosts["keyed"];
         assert!(keyed["key_path"].is_string(), "{keyed}");

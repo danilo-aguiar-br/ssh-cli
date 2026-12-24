@@ -11,6 +11,9 @@ use crate::constants::{
 use crate::errors::{SshCliError, SshCliResult};
 use crate::paths::{validate_and_normalize, xdg_config_dir};
 
+/// Private key of a pending ACME order, kept from before the request is sent.
+const ACME_ORDER_KEY_FILE_NAME: &str = "order-key.json";
+
 /// Resolves the TLS root directory under the active config dir.
 ///
 /// Priority: explicit `config_override` (its parent when it names the `.toml` file) →
@@ -89,6 +92,12 @@ pub fn order_json_path(dir: &Path) -> PathBuf {
     dir.join(TLS_ACME_ORDER_FILE_NAME)
 }
 
+/// Path of the private key saved for the pending ACME order.
+#[must_use]
+pub fn order_key_json_path(dir: &Path) -> PathBuf {
+    dir.join(ACME_ORDER_KEY_FILE_NAME)
+}
+
 /// Sanitizes a DNS name for use as a single path component.
 ///
 /// Allows letters, digits, `.`, `-`, `_`. Rejects empty, `..`, separators.
@@ -120,8 +129,7 @@ pub(crate) fn ensure_dir(path: &Path) -> SshCliResult<()> {
     // New levels are born `0o700`; the leaf is then forced to `0o700` even when it
     // already existed, because a TLS directory holds private keys.
     if !path.is_dir() {
-        crate::fs_perm::ensure_config_dir(path)
-            .map_err(|e| SshCliError::tls_msg(format!("create TLS dir {}: {e}", path.display())))?;
+        crate::fs_perm::ensure_config_dir(path).map_err(|e| e.at_path("create", path))?;
     }
     // Best-effort secret dir mode (matches prior ignore-on-error chmod).
     let _ = crate::fs_perm::set_secret_dir_mode(path);
@@ -139,8 +147,34 @@ pub(crate) fn write_secret_file(path: &Path, data: &[u8]) -> SshCliResult<()> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
-    crate::fs_perm::write_secret_file_atomic(path, data)
-        .map_err(|e| SshCliError::tls_msg(format!("write {}: {e}", path.display())))
+    crate::fs_perm::write_secret_file_atomic(path, data).map_err(|e| e.at_path("write", path))
+}
+
+/// Replaces the certificate and the private key of `dir`, one right after the other.
+///
+/// Both files are complete on disk before the first rename, so a full disk or a denied
+/// write leaves the pair in use untouched.
+pub(crate) fn write_pem_pair(dir: &Path, cert_pem: &[u8], key_pem: &[u8]) -> SshCliResult<()> {
+    ensure_dir(dir)?;
+    let cert = stage_secret(dir, cert_pem).map_err(|e| e.at_path("write into", dir))?;
+    let key = stage_secret(dir, key_pem).map_err(|e| e.at_path("write into", dir))?;
+    for (staged, target) in [(cert, cert_pem_path(dir)), (key, key_pem_path(dir))] {
+        staged
+            .persist(&target)
+            .map_err(|e| SshCliError::Io(e.error).at_path("replace", &target))?;
+    }
+    Ok(())
+}
+
+/// Writes `data` to a private temporary file in `dir` and flushes it to disk.
+fn stage_secret(dir: &Path, data: &[u8]) -> SshCliResult<tempfile::NamedTempFile> {
+    use std::io::Write;
+
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(data)?;
+    staged.as_file().sync_all()?;
+    crate::fs_perm::set_secret_file_mode(staged.path())?;
+    Ok(staged)
 }
 
 #[cfg(test)]

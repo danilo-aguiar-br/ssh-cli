@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danilo-aguiar-br/ssh-cli/docs/schemas/vps-import.schema.json",
   "title": "vps import JSON",
-  "description": "Success payload of `ssh-cli vps import --file <FILE> --json`. An import silently overwrites a host of the same name, so `replaced` names every host that existed before and was overwritten: the same fact the `--dry-run` plan reports per host as `replaces_existing`. The `--dry-run` plan itself is `dry-run.schema.json`, not this document.",
+  "description": "Success payload of `ssh-cli vps import --file <FILE> --json`. An import replaces a host of the same name, except when that would lose a stored credential or its TLS settings, or allow sudo again on a host with `disable_sudo`, which exits 64, so `replaced` names every host that existed before and was overwritten: the same fact the `--dry-run` plan reports per host as `replaces_existing`. The login itself is not protected: a file that brings any login of its own replaces the stored password, key or agent login of that host. The `--dry-run` plan itself is `dry-run.schema.json`, not this document.",
   "type": "object",
   "additionalProperties": true,
   "required": [

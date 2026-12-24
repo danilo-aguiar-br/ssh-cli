@@ -2,7 +2,7 @@
         use crate::ssh::scp_wire::{
             classify_scp_message, format_scp_t_line, format_scp_upload_header,
             format_scp_upload_header_with_mode, interpret_scp_status, parse_scp_header,
-            parse_scp_t_line, partial_download_path, remote_scp_command, SCP_PARTIAL_SUFFIX,
+            parse_scp_t_line, remote_scp_command, split_scp_line,
         };
         use crate::errors::SshCliError;
 
@@ -150,9 +150,9 @@
         }
 
         #[test]
-        fn format_scp_upload_header_uses_basename() {
-            let header = format_scp_upload_header(1, "/tmp/dir/nome.bin");
-            assert_eq!(header, "C0644 1 nome.bin\n");
+        fn format_scp_upload_header_keeps_the_name() {
+            let header = format_scp_upload_header(1, r"a\b.bin");
+            assert_eq!(header, "C0644 1 a\\b.bin\n");
         }
 
         #[test]
@@ -176,13 +176,13 @@
         }
 
         #[test]
-        fn classificar_mensagem_scp_protocol_permanece_canal() {
-            let err = classify_scp_message("SCP: protocol error");
-            assert!(matches!(err, SshCliError::ChannelFailed { .. }));
-            assert_eq!(err.exit_code(), 74);
-            let err2 = classify_scp_message("SCP stderr: Permission denied");
-            assert!(matches!(err2, SshCliError::ChannelFailed { .. }));
-            assert_eq!(err2.exit_code(), 74);
+        fn classify_scp_message_reports_a_permanent_refusal() {
+            for text in ["SCP: protocol error", "scp: /x: Permission denied"] {
+                let err = classify_scp_message(text);
+                assert!(matches!(err, SshCliError::RemoteRefused(_)), "{err:?}");
+                assert_eq!(err.exit_code(), 74);
+                assert!(!err.is_retryable());
+            }
         }
 
         #[test]
@@ -194,13 +194,15 @@
 
         #[test]
         fn remote_scp_command_escapes_the_path_and_uses_dash_p() {
-            let cmd = remote_scp_command("-t", std::path::Path::new("/tmp/a b.txt"));
+            let cmd = remote_scp_command("-t", std::path::Path::new("/tmp/a b.txt"), false)
+                .expect("POSIX path");
             assert_eq!(cmd, "scp -tp '/tmp/a b.txt'");
-            let cmd_f = remote_scp_command("-f", std::path::Path::new("/var/log/a.log"));
+            let cmd_f = remote_scp_command("-f", std::path::Path::new("/var/log/a.log"), false)
+                .expect("POSIX path");
             assert_eq!(cmd_f, "scp -fp '/var/log/a.log'");
             // Idempotent if it already contains p.
             assert_eq!(
-                remote_scp_command("-fp", std::path::Path::new("/x")),
+                remote_scp_command("-fp", std::path::Path::new("/x"), false).expect("POSIX path"),
                 "scp -fp '/x'"
             );
         }
@@ -224,11 +226,62 @@
             assert_eq!(h, "C0755 10 x.sh\n");
         }
 
+
         #[test]
-        fn partial_download_path_suffix() {
-            let p = partial_download_path(std::path::Path::new("/tmp/out.bin"));
-            assert!(p.to_string_lossy().ends_with(SCP_PARTIAL_SUFFIX));
-            assert!(p.to_string_lossy().contains("out.bin"));
+        fn parse_header_adversarial_no_panic() {
+            for s in [
+                "",
+                "C",
+                "Cxxxx",
+                "T",
+                "T1",
+                "\0\n",
+                "C0644 not_a_size name\n",
+                "C9999 1 x\n",
+            ] {
+                let _ = parse_scp_header(s);
+                let _ = parse_scp_t_line(s);
+                let _ = interpret_scp_status(s.as_bytes());
+            }
+        }
+
+        /// B2: a source may coalesce header and payload in one packet. The line must
+        /// come back intact and the payload must survive as `rest`.
+        #[test]
+        fn split_line_keeps_coalesced_payload() {
+            let packet = b"C0644 5 f.txt\nhello\0".to_vec();
+            let (line, rest) = split_scp_line(packet);
+            assert_eq!(line, b"C0644 5 f.txt\n");
+            assert_eq!(rest, b"hello\0");
+            let (mode, size) = parse_scp_header(&String::from_utf8_lossy(&line)).expect("header");
+            assert_eq!(mode, 0o644);
+            assert_eq!(size, 5);
+        }
+
+        /// A `T` line coalesced with the `C` header must not lose the header.
+        #[test]
+        fn split_line_keeps_coalesced_header_after_t_line() {
+            let packet = b"T1700000000 0 1700000000 0\nC0600 2 a\n".to_vec();
+            let (t_line, rest) = split_scp_line(packet);
+            assert_eq!(
+                parse_scp_t_line(&String::from_utf8_lossy(&t_line)).expect("t"),
+                (1_700_000_000, 1_700_000_000)
+            );
+            let (header, tail) = split_scp_line(rest);
+            assert!(tail.is_empty());
+            assert_eq!(
+                parse_scp_header(&String::from_utf8_lossy(&header)).expect("header"),
+                (0o600, 2)
+            );
+        }
+
+        /// Without a newline the whole buffer is the (incomplete) line and nothing is
+        /// silently dropped.
+        #[test]
+        fn split_line_without_newline_returns_everything() {
+            let (line, rest) = split_scp_line(b"C0644 5 f".to_vec());
+            assert_eq!(line, b"C0644 5 f");
+            assert!(rest.is_empty());
         }
 
         #[test]

@@ -148,6 +148,11 @@ pub struct ErrorEnvelope {
     /// Whether that host came from the active marker instead of argv.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub active_fallback: Option<bool>,
+    /// `Some(true)` when the end of the remote command was never confirmed, else absent.
+    ///
+    /// `retryable` is always false next to it: repeating could run the command twice.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub remote_process_may_be_running: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +227,7 @@ mod tests {
             host_resolved: None,
             host_source: None,
             active_fallback: None,
+            remote_process_may_be_running: None,
         };
         let s = serde_json::to_string(&env).expect("envelope serializes");
         assert!(!s.contains('\n'), "agent wire must be compact: {s}");
@@ -248,6 +254,7 @@ mod tests {
             host_resolved: None,
             host_source: None,
             active_fallback: None,
+            remote_process_may_be_running: None,
         };
         let s = serde_json::to_string(&env).expect("envelope serializes");
         assert!(!s.contains("target_resolved"), "{s}");

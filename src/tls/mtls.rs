@@ -4,8 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
-use super::paths::{cert_pem_path, ensure_dir, key_pem_path, mtls_identity_dir, write_secret_file};
-use super::pem::{load_cert_chain, load_private_key};
+use rustls::sign::CertifiedKey;
+
+use super::paths::{cert_pem_path, key_pem_path, mtls_identity_dir, write_pem_pair};
+use super::pem::{
+    load_cert_chain, load_private_key, parse_cert_chain, parse_private_key, read_pem,
+};
 use crate::errors::{SshCliError, SshCliResult};
 
 /// Named mTLS client identity on disk.
@@ -23,37 +27,37 @@ pub struct MtlsIdentity {
 ///
 /// # Errors
 /// Returns an error when the identity name is invalid, when either PEM file cannot be read
-/// or parsed, or when the identity directory cannot be created or written.
+/// or parsed, when the key does not belong to the certificate, or when the identity
+/// directory cannot be created or written.
 pub fn mtls_import(
     config_override: Option<&Path>,
     name: &str,
     cert_src: &Path,
     key_src: &Path,
 ) -> SshCliResult<MtlsIdentity> {
-    // Validate PEMs before writing.
-    let _ = load_cert_chain(cert_src)?;
-    let _ = load_private_key(key_src)?;
-
     let dir = mtls_identity_dir(config_override, name)?;
-    ensure_dir(&dir)?;
-    let cert_path = cert_pem_path(&dir);
-    let key_path = key_pem_path(&dir);
+    // Each file is read once, so the bytes that were checked are the bytes that are kept.
+    let cert_pem = read_pem(cert_src)?;
+    let key_pem = read_pem(key_src)?;
+    let chain = parse_cert_chain(cert_src, &cert_pem)?;
+    let key = parse_private_key(key_src, &key_pem)?;
+    // `from_der` accepts a pair it cannot compare, so `keys_match` has to say yes as well.
+    CertifiedKey::from_der(chain, key, &rustls::crypto::aws_lc_rs::default_provider())
+        .and_then(|pair| pair.keys_match())
+        .map_err(|e| {
+            SshCliError::InvalidArgument(format!(
+                "private key {} cannot be used with certificate {}: {e}",
+                key_src.display(),
+                cert_src.display()
+            ))
+        })?;
 
-    // Bounded: these are the only two reads in the crate that take an operator-supplied
-    // path with no cap. PEM material is kilobytes; refusing beyond `MAX_PEM_FILE_BYTES`
-    // costs nothing legitimate and removes the one unbounded allocation an argument
-    // could steer.
-    let cert_bytes = crate::paths::read_bytes_capped(cert_src, crate::paths::MAX_PEM_FILE_BYTES)
-        .map_err(|e| SshCliError::tls_msg(format!("read {}: {e}", cert_src.display())))?;
-    let key_bytes = crate::paths::read_bytes_capped(key_src, crate::paths::MAX_PEM_FILE_BYTES)
-        .map_err(|e| SshCliError::tls_msg(format!("read {}: {e}", key_src.display())))?;
-    write_secret_file(&cert_path, &cert_bytes)?;
-    write_secret_file(&key_path, &key_bytes)?;
+    write_pem_pair(&dir, &cert_pem, &key_pem)?;
 
     Ok(MtlsIdentity {
         name: name.to_owned(),
-        cert_path,
-        key_path,
+        cert_path: cert_pem_path(&dir),
+        key_path: key_pem_path(&dir),
     })
 }
 
@@ -69,10 +73,9 @@ pub fn mtls_list(config_override: Option<&Path>) -> SshCliResult<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut names = Vec::new();
-    for entry in
-        std::fs::read_dir(&root).map_err(|e| SshCliError::tls_msg(format!("list mtls: {e}")))?
-    {
-        let entry = entry.map_err(|e| SshCliError::tls_msg(format!("list mtls entry: {e}")))?;
+    let unreadable = |e| SshCliError::Io(e).at_path("list", &root);
+    for entry in std::fs::read_dir(&root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             if let Some(n) = entry.file_name().to_str() {
                 let cert = cert_pem_path(&entry.path());
@@ -124,9 +127,7 @@ pub fn mtls_remove(config_override: Option<&Path>, name: &str) -> SshCliResult<(
             "mTLS identity '{name}' not found"
         )));
     }
-    std::fs::remove_dir_all(&dir)
-        .map_err(|e| SshCliError::tls_msg(format!("remove mTLS '{name}': {e}")))?;
-    Ok(())
+    std::fs::remove_dir_all(&dir).map_err(|e| SshCliError::Io(e).at_path("remove", &dir))
 }
 
 /// Resolves mTLS paths: either explicit paths or an XDG identity name.

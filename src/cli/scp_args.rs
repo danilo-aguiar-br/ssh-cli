@@ -34,7 +34,7 @@ pub enum ScpAction {
         /// SSH authentication overrides (password/key/passphrase).
         #[command(flatten)]
         auth: SshAuthArgs,
-        /// SSH timeout override in milliseconds (covers connect+transfer).
+        /// Deadline in milliseconds for the connection, and again for each file.
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
         /// JSON output (from global `--json`).
@@ -64,7 +64,7 @@ pub enum ScpAction {
         /// SSH authentication overrides (password/key/passphrase).
         #[command(flatten)]
         auth: SshAuthArgs,
-        /// SSH timeout override in milliseconds (covers connect+transfer).
+        /// Deadline in milliseconds for the connection, and again for each file.
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
         /// JSON output (from global `--json`).

@@ -5,6 +5,21 @@
 
 use super::*;
 
+/// `--recursive` copies one folder, so a plan with a list of files refuses it on one
+/// host and in a fleet alike.
+fn refuse_recursive_files(
+    plan: &crate::cli::ScpPathPlan,
+    recursive: bool,
+    direction: &str,
+) -> Result<(), SshCliError> {
+    if recursive && !matches!(plan, crate::cli::ScpPathPlan::Single { .. }) {
+        return Err(SshCliError::InvalidArgument(format!(
+            "sftp multi-file {direction} does not combine with --recursive"
+        )));
+    }
+    Ok(())
+}
+
 /// Runs the `sftp` subcommand.
 ///
 /// # Errors
@@ -16,7 +31,7 @@ pub async fn run_sftp(
     opts: SftpOptions,
 ) -> anyhow::Result<()> {
     if crate::signals::should_stop() {
-        return Err(anyhow::anyhow!(crate::constants::OPERATION_CANCELLED_MSG));
+        return Err(SshCliError::Cancelled.into());
     }
 
     match action {
@@ -38,17 +53,19 @@ pub async fn run_sftp(
                 target,
             )
             .map_err(SshCliError::InvalidArgument)?;
+            refuse_recursive_files(&plan, recursive, "upload")?;
             match plan {
                 crate::cli::ScpPathPlan::Single {
                     selection,
                     path_a: local,
                     path_b: remote,
                 } => {
+                    let remote = remote_str(&remote)?;
                     if selection.is_batch() {
                         return batch::run_sftp_all_upload(
                             &selection,
                             &local,
-                            &remote_str(&remote),
+                            &remote,
                             config_override,
                             opts,
                         )
@@ -64,7 +81,6 @@ pub async fn run_sftp(
                         connect_client(vps_name.as_str(), config_override.as_deref(), &opts)
                             .await?;
                     let echo = designated_target(vps_name.as_str());
-                    let remote = remote_str(&remote);
                     let result = if opts.recursive {
                         client.sftp_upload_tree(&local, &remote).await
                     } else {
@@ -86,73 +102,23 @@ pub async fn run_sftp(
                     sources,
                     dest_dir,
                 } => {
-                    if opts.recursive {
-                        return Err(SshCliError::InvalidArgument(
-                            "sftp multi-file upload does not combine with --recursive".into(),
-                        )
-                        .into());
-                    }
+                    let dest = remote_str(&dest_dir)?;
+                    let files = batch::upload_plan(&sources, &dest)?;
                     let client =
                         connect_client(vps.as_str(), config_override.as_deref(), &opts).await?;
                     let echo = designated_target(vps.as_str());
-                    let dest = remote_str(&dest_dir);
                     let local_label = sources
                         .first()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
-                    let start = Instant::now();
-                    let timeout_ms = client.timeout_ms();
-                    // B10: `--timeout` is a per-operation budget. Wrapping the whole
-                    // loop made the deadline shrink with every extra file, so a
-                    // healthy 40-file batch failed while each single file was fast.
-                    let result = async {
-                        let sftp =
-                            sftp_session::under_timeout(timeout_ms, client.open_sftp()).await?;
-                        let mut bytes = 0_u64;
-                        let mut err: Option<SshCliError> = None;
-                        for src in &sources {
-                            let name = src
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| SFTP_FALLBACK_BASENAME.to_owned());
-                            if let Err(e) = validate_entry_name(&name) {
-                                err = Some(e);
-                                break;
-                            }
-                            let remote = crate::ssh::sftp_path::join_remote(&dest, &name);
-                            let one = sftp_session::under_timeout(
-                                timeout_ms,
-                                sftp_session::upload_file(&sftp, src, &remote),
-                            )
-                            .await;
-                            match one {
-                                Ok(r) => bytes = bytes.saturating_add(r.bytes_transferred),
-                                Err(e) => {
-                                    err = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        sftp_session::close_sftp(&sftp).await;
-                        if let Some(e) = err {
-                            return Err(e);
-                        }
-                        Ok(bytes)
-                    }
-                    .await;
+                    let result = batch::upload_files(&client, &files).await;
                     let _ = client.disconnect().await;
-                    let bytes = result?;
                     emit_transfer(
                         "upload",
                         &echo,
                         &local_label,
                         &dest,
-                        TransferResult {
-                            bytes_transferred: bytes,
-                            duration_ms: u64::try_from(start.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                            ..Default::default()
-                        },
+                        result?,
                         opts.json,
                         false,
                     )?;
@@ -165,7 +131,7 @@ pub async fn run_sftp(
                     return batch::run_sftp_multi_host_multi_file_upload(
                         &selection,
                         sources,
-                        &remote_str(&dest_dir),
+                        &remote_str(&dest_dir)?,
                         config_override,
                         opts,
                     )
@@ -191,16 +157,18 @@ pub async fn run_sftp(
                 target,
             )
             .map_err(SshCliError::InvalidArgument)?;
+            refuse_recursive_files(&plan, recursive, "download")?;
             match plan {
                 crate::cli::ScpPathPlan::Single {
                     selection,
                     path_a: remote,
                     path_b: local,
                 } => {
+                    let remote = remote_str(&remote)?;
                     if selection.is_batch() {
                         return batch::run_sftp_all_download(
                             &selection,
-                            &remote_str(&remote),
+                            &remote,
                             &local,
                             config_override,
                             opts,
@@ -217,7 +185,6 @@ pub async fn run_sftp(
                         connect_client(vps_name.as_str(), config_override.as_deref(), &opts)
                             .await?;
                     let echo = designated_target(vps_name.as_str());
-                    let remote = remote_str(&remote);
                     let result = if opts.recursive {
                         client.sftp_download_tree(&remote, &local).await
                     } else {
@@ -239,12 +206,6 @@ pub async fn run_sftp(
                     sources: remotes,
                     dest_dir: local_dir,
                 } => {
-                    if opts.recursive {
-                        return Err(SshCliError::InvalidArgument(
-                            "sftp multi-file download does not combine with --recursive".into(),
-                        )
-                        .into());
-                    }
                     let client =
                         connect_client(vps.as_str(), config_override.as_deref(), &opts).await?;
                     let echo = designated_target(vps.as_str());
@@ -253,66 +214,14 @@ pub async fn run_sftp(
                         .first()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
-                    let start = Instant::now();
-                    let timeout_ms = client.timeout_ms();
-                    let local_root = local_dir.clone();
-                    // B10: per-file deadline (see the upload path above).
-                    let result = async {
-                        tokio::fs::create_dir_all(&local_dir)
-                            .await
-                            .map_err(SshCliError::Io)?;
-                        let sftp =
-                            sftp_session::under_timeout(timeout_ms, client.open_sftp()).await?;
-                        let mut bytes = 0_u64;
-                        let mut err: Option<SshCliError> = None;
-                        for remote_p in &remotes {
-                            let remote = remote_str(remote_p);
-                            let name = remote_p
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| SFTP_FALLBACK_BASENAME.to_owned());
-                            if let Err(e) = validate_entry_name(&name) {
-                                err = Some(e);
-                                break;
-                            }
-                            let local = local_dir.join(&name);
-                            if let Err(e) = ensure_local_under(&local_root, &local) {
-                                err = Some(e);
-                                break;
-                            }
-                            let one = sftp_session::under_timeout(
-                                timeout_ms,
-                                sftp_session::download_file(&sftp, &remote, &local),
-                            )
-                            .await;
-                            match one {
-                                Ok(r) => bytes = bytes.saturating_add(r.bytes_transferred),
-                                Err(e) => {
-                                    err = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        sftp_session::close_sftp(&sftp).await;
-                        if let Some(e) = err {
-                            return Err(e);
-                        }
-                        Ok(bytes)
-                    }
-                    .await;
+                    let result = batch::download_files(&client, &remotes, &local_dir).await;
                     let _ = client.disconnect().await;
-                    let bytes = result?;
                     emit_transfer(
                         "download",
                         &echo,
                         &local_label,
                         &remote_label,
-                        TransferResult {
-                            bytes_transferred: bytes,
-                            duration_ms: u64::try_from(start.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                            ..Default::default()
-                        },
+                        result?,
                         opts.json,
                         false,
                     )?;
@@ -361,16 +270,10 @@ pub async fn run_sftp(
             let json = opts.json || json_local;
             let start = Instant::now();
             let client = connect_client(&vps_name, config_override.as_deref(), &opts).await?;
-            let timeout_ms = client.timeout_ms();
-            let result = sftp_session::under_timeout(timeout_ms, async {
-                let sftp = client.open_sftp().await?;
-                let result = sftp_session::mkdir(&sftp, &remote).await;
-                sftp_session::close_sftp(&sftp).await;
-                result
+            change_remote(&client, async |sftp| {
+                sftp_session::mkdir(sftp, &remote).await
             })
-            .await;
-            let _ = client.disconnect().await;
-            result?;
+            .await?;
             emit_fs_op(
                 "mkdir",
                 &vps_name,
@@ -402,16 +305,10 @@ pub async fn run_sftp(
             }
             let start = Instant::now();
             let client = connect_client(&vps_name, config_override.as_deref(), &opts).await?;
-            let timeout_ms = client.timeout_ms();
-            let result = sftp_session::under_timeout(timeout_ms, async {
-                let sftp = client.open_sftp().await?;
-                let result = sftp_session::rmdir(&sftp, &remote).await;
-                sftp_session::close_sftp(&sftp).await;
-                result
+            change_remote(&client, async |sftp| {
+                sftp_session::rmdir(sftp, &remote).await
             })
-            .await;
-            let _ = client.disconnect().await;
-            result?;
+            .await?;
             emit_fs_op(
                 "rmdir",
                 &vps_name,
@@ -440,16 +337,7 @@ pub async fn run_sftp(
             }
             let start = Instant::now();
             let client = connect_client(&vps_name, config_override.as_deref(), &opts).await?;
-            let timeout_ms = client.timeout_ms();
-            let result = sftp_session::under_timeout(timeout_ms, async {
-                let sftp = client.open_sftp().await?;
-                let result = sftp_session::rm(&sftp, &remote).await;
-                sftp_session::close_sftp(&sftp).await;
-                result
-            })
-            .await;
-            let _ = client.disconnect().await;
-            result?;
+            change_remote(&client, async |sftp| sftp_session::rm(sftp, &remote).await).await?;
             emit_fs_op(
                 "rm",
                 &vps_name,
@@ -488,16 +376,10 @@ pub async fn run_sftp(
             let json = opts.json || json_local;
             let start = Instant::now();
             let client = connect_client(&vps_name, config_override.as_deref(), &opts).await?;
-            let timeout_ms = client.timeout_ms();
-            let result = sftp_session::under_timeout(timeout_ms, async {
-                let sftp = client.open_sftp().await?;
-                let result = sftp_session::rename(&sftp, &from, &to).await;
-                sftp_session::close_sftp(&sftp).await;
-                result
+            change_remote(&client, async |sftp| {
+                sftp_session::rename(sftp, &from, &to).await
             })
-            .await;
-            let _ = client.disconnect().await;
-            result?;
+            .await?;
             emit_fs_op(
                 "rename",
                 &vps_name,
@@ -509,4 +391,33 @@ pub async fn run_sftp(
         }
     }
     Ok(())
+}
+
+/// Runs one verb that changes the server, in an SFTP session of its own, and disconnects.
+///
+/// Opening the session changes nothing there, so it has its own deadline and may be
+/// repeated. Once the verb is sent, an end without an answer means that it may have taken
+/// effect.
+async fn change_remote(
+    client: &SshClient,
+    verb: impl AsyncFnOnce(&sftp_session::Sftp<'_>) -> SshCliResult<()>,
+) -> SshCliResult<()> {
+    let timeout_ms = client.timeout_ms();
+    let result = match sftp_session::under_timeout(timeout_ms, client.open_sftp()).await {
+        Ok(sftp) => {
+            let done = sftp_session::under_timeout(timeout_ms, verb(&sftp)).await;
+            // A success counts too: printing its result may still fail.
+            if matches!(
+                done,
+                Ok(()) | Err(SshCliError::SshTimeout(_) | SshCliError::ChannelFailed { .. })
+            ) {
+                crate::json_wire::set_remote_work_done();
+            }
+            sftp_session::close_sftp(&sftp).await;
+            done
+        }
+        Err(e) => Err(e),
+    };
+    let _ = client.disconnect().await;
+    result
 }

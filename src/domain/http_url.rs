@@ -131,10 +131,10 @@ impl TryFrom<String> for HttpsUrl {
     }
 }
 
-impl TryFrom<&str> for HttpsUrl {
-    type Error = DomainError;
+impl std::str::FromStr for HttpsUrl {
+    type Err = DomainError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_new(value)
     }
 }

@@ -378,6 +378,19 @@ fn seed_agent(tmp: &TempDir, name: &str) {
     );
 }
 
+/// Self-signed test CA. `--tls-ca` reads the certificate, so a placeholder is refused.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBajCCARCgAwIBAgIUVtSX4Wd5wfuQwp+bVhOA2mD7XgYwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPc3NoLWNsaSB0ZXN0IENBMCAXDTI2MTIyNDA5Mzk0MloYDzIx
+MjYxMTMwMDkzOTQyWjAaMRgwFgYDVQQDDA9zc2gtY2xpIHRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAREy6u9bV8sUj26hCfffge3R/KmHrYnPOYOBHzS
+sBbFoeh7H8V5f8g06VynRi5Xd2NvvGeYL7vABctB0YLT2f00ozIwMDAdBgNVHQ4E
+FgQUedTWuCvDO/4QIvhwWfX9eNx+/N0wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO
+PQQDAgNIADBFAiBFSEnLhwKJk56Daev03UF9vBMPeqhgcXSLzM9DOvIxgQIhAOoZ
+zK75y11ZAPjbmmA+i1XRvLa48qp6HbXrGNg6Vvh6
+-----END CERTIFICATE-----
+";
+
 /// Registers a host with every conditional field set except the agent pair.
 fn seed_full(tmp: &TempDir, fixtures: &Path, name: &str) {
     let cert = fixtures.join("client.crt");
@@ -392,6 +405,8 @@ fn seed_full(tmp: &TempDir, fixtures: &Path, name: &str) {
         "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
     )
     .expect("write client key");
+    let ca = fixtures.join("ca.pem");
+    std::fs::write(&ca, CA_PEM).expect("write CA");
     run_ok(
         tmp,
         &[
@@ -426,6 +441,8 @@ fn seed_full(tmp: &TempDir, fixtures: &Path, name: &str) {
             &utf8(&cert),
             "--tls-client-key",
             &utf8(&key),
+            "--tls-ca",
+            &utf8(&ca),
             "--disable-sudo",
             "--timeout",
             "9000",

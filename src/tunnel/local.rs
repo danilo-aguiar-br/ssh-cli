@@ -10,7 +10,7 @@
 //! saturation accounting in triplicate — and those are precisely the parts that
 //! are easy to get subtly wrong in one copy and not the others.
 
-use super::TunnelStats;
+use super::{lifecycle, TunnelStats};
 use crate::errors::SshCliError;
 use crate::output;
 use crate::ssh::client::SshClientTrait;
@@ -18,7 +18,9 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::task::JoinSet;
 
 /// What an accepted local connection is forwarded to.
 #[derive(Debug, Clone)]
@@ -86,9 +88,14 @@ pub struct LocalServe {
     pub json: bool,
     /// Destination selector.
     pub kind: ForwardKind,
+    /// Longest wait for the SOCKS5 handshake of one client, which holds a permit.
+    pub handshake_timeout: Duration,
 }
 
-/// Binds locally and forwards every accepted connection until signal or drop.
+/// Binds locally and forwards every accepted connection until a signal, a lost SSH
+/// connection, a fatal listener error or drop.
+///
+/// Whatever ended the loop after the bind is told through `stats`, not as an error.
 ///
 /// # Errors
 /// Bind failures, classified by [`std::io::ErrorKind`] so a busy port (retryable)
@@ -108,6 +115,7 @@ pub async fn serve(
         timeout_ms,
         json,
         kind,
+        handshake_timeout,
     } = params;
 
     let bind_target = format!("{bind_addr}:{local_port}");
@@ -202,7 +210,7 @@ pub async fn serve(
     // Track forwards so shutdown can drain/abort instead of detaching `tokio::spawn`.
     // Admission gate: Semaphore (Rules Rust — never unbounded spawn on accept).
     // Workload: I/O-bound bidirectional copy; saturates FDs + SSH channels.
-    let mut forwards = tokio::task::JoinSet::new();
+    let mut forwards = JoinSet::new();
     let forward_limit = crate::concurrency::effective_limit();
     let forward_sem = crate::concurrency::semaphore(forward_limit);
     tracing::debug!(
@@ -210,18 +218,32 @@ pub async fn serve(
         "tunnel forward admission gate ready"
     );
 
-    loop {
-        if crate::signals::should_stop() {
-            tracing::info!(
-                force = crate::signals::is_force_exit(),
-                "tunnel cancelled by signal"
-            );
-            stats.stopped_by_signal.store(true, Ordering::Release);
-            break;
-        }
+    let spawn_forward =
+        |forwards: &mut JoinSet<()>, socket: TcpStream, permit: OwnedSemaphorePermit| {
+            let kind = kind.clone();
+            let client = Arc::clone(&client);
+            let stats = Arc::clone(&stats);
+            forwards.spawn(async move {
+                let _permit = permit; // RAII release on task end
+                stats.forwards_served.fetch_add(1, Ordering::Relaxed);
+                let done = handle_connection(socket, client, &kind, handshake_timeout, &stats);
+                if let Err(e) = done.await {
+                    tracing::warn!(err = %e, "tunnel forwarding failed");
+                }
+            });
+        };
 
+    let mut wake = lifecycle::wake_timer();
+    // Accepted, but without a permit yet. Kept here so that the loop goes on looking at
+    // the signal and at the session while the tunnel is full.
+    let mut waiting: Option<TcpStream> = None;
+    // Off while the system is out of resources, where `accept` fails at once and would
+    // turn the loop into a busy one.
+    let mut accepting = true;
+    let mut shortage_reported = false;
+    while !lifecycle::must_stop(client.as_ref(), &stats) {
         tokio::select! {
-            accept_result = listener.accept() => {
+            accept_result = listener.accept(), if accepting && waiting.is_none() => {
                 match accept_result {
                     Ok((socket, addr)) => {
                         tracing::debug!(address = %addr, "new local connection");
@@ -229,68 +251,41 @@ pub async fn serve(
                         if let Err(e) = socket.set_nodelay(true) {
                             tracing::debug!(err = %e, %addr, "tunnel set_nodelay failed");
                         }
-                        let kind_c = kind.clone();
-                        // Explicit Arc::clone: refcount only (not deep clone of the client).
-                        let client_c = Arc::clone(&client);
-                        // Block new accepts from over-subscribing: acquire before spawn,
-                        // interleaved with join_next via try_acquire + wait path below.
-                        let permit = match forward_sem.clone().try_acquire_owned() {
-                            Ok(p) => p,
+                        match Arc::clone(&forward_sem).try_acquire_owned() {
+                            Ok(permit) => spawn_forward(&mut forwards, socket, permit),
                             Err(_) => {
-                                // G-TUN-R12: record and announce saturation. Previously the
-                                // wait was completely silent, so the only symptom was rising
-                                // latency with no stated cause — and the operator had no way
-                                // to know the bottleneck was their own --max-concurrency.
-                                let prior = stats
-                                    .capacity_waits
-                                    .fetch_add(1, Ordering::Relaxed);
-                                if prior == 0 {
-                                    tracing::warn!(
-                                        max_concurrency = forward_limit,
-                                        "tunnel forward concurrency saturated; new connections are queuing"
-                                    );
-                                }
-                                // At capacity: wait for a permit or a completed forward.
-                                tokio::select! {
-                                    p = crate::concurrency::acquire_owned(&forward_sem) => p,
-                                    Some(joined) = forwards.join_next() => {
-                                        if let Err(e) = joined {
-                                            tracing::debug!(err = %e, "tunnel forward task ended with join error");
-                                        }
-                                        crate::concurrency::acquire_owned(&forward_sem).await
-                                    }
-                                }
+                                lifecycle::note_capacity_wait(&stats, forward_limit);
+                                waiting = Some(socket);
                             }
-                        };
-                        let served = Arc::clone(&stats);
-                        forwards.spawn(async move {
-                            let _permit = permit; // RAII release on task end
-                            served.forwards_served.fetch_add(1, Ordering::Relaxed);
-                            if let Err(e) = handle_connection(socket, client_c, &kind_c).await {
-                                tracing::warn!(err = %e, "tunnel forwarding failed");
-                            }
-                        });
+                        }
+                    }
+                    // G-NET: one client that gave up says nothing about the listener.
+                    Err(e) if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) => {
+                        tracing::debug!(err = %e, "transient accept error; continuing");
+                    }
+                    Err(e) if crate::errors::io_error_is_retryable(&e) => {
+                        accepting = false;
+                        if !shortage_reported {
+                            shortage_reported = true;
+                            tracing::warn!(err = %e, "cannot accept connections for now; retrying");
+                        }
                     }
                     Err(e) => {
-                        // G-NET: do not tear down the accept loop on transient errors.
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::ConnectionAborted
-                                | std::io::ErrorKind::ConnectionReset
-                        ) {
-                            tracing::debug!(err = %e, "transient accept error; continuing");
-                            continue;
-                        }
                         tracing::error!(err = %e, "accept failed (fatal)");
-                        // G-TUN-R07: this ends the loop while `bound` is already true,
-                        // so the deadline wrapper returns Ok and the process exits 0.
-                        // Recording the reason is what lets an agent tell a tunnel that
-                        // died three seconds in from one that served its full lifetime.
-                        stats.stopped_by_accept_error.store(true, Ordering::Release);
+                        stats.fail_accept(e);
                         break;
                     }
+                }
+            }
+            permit = crate::concurrency::acquire_owned(&forward_sem), if waiting.is_some() => {
+                if let Some(socket) = waiting.take() {
+                    spawn_forward(&mut forwards, socket, permit);
                 }
             }
             // Reap completed forwards so JoinSet does not grow unbounded.
@@ -299,18 +294,14 @@ pub async fn serve(
                     tracing::debug!(err = %e, "tunnel forward task ended with join error");
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(
-                crate::constants::TUNNEL_SIGNAL_POLL_INTERVAL_MS,
-            )) => {
-                // signal polling interval
-            }
+            _ = wake.tick() => accepting = true,
         }
     }
 
     // Stop accepting new local connections, then drain or abort active forwards.
+    drop(waiting);
     drop(listener);
-    super::drain_forwards(&mut forwards).await;
-    let _ = client.disconnect().await;
+    lifecycle::wind_down(client.as_ref(), &mut forwards).await;
 
     // `tunnel_closed` is emitted by `run_tunnel`, not here: on the deadline path this
     // future is cancelled mid-poll and never reaches this line.
@@ -319,9 +310,11 @@ pub async fn serve(
 
 /// Routes one accepted socket to the destination its mode dictates.
 async fn handle_connection(
-    socket: tokio::net::TcpStream,
+    socket: TcpStream,
     client: Arc<dyn SshClientTrait>,
     kind: &ForwardKind,
+    handshake_timeout: Duration,
+    stats: &TunnelStats,
 ) -> Result<()> {
     match kind {
         ForwardKind::Tcp { host, port } => {
@@ -333,24 +326,33 @@ async fn handle_connection(
                     crate::constants::TUNNEL_CHANNEL_ORIGIN_PORT,
                 )
                 .await?;
+            stats.note_connected();
             super::pump(socket, channel, host, *port).await
         }
         ForwardKind::StreamLocal { socket_path } => {
             let channel = client.open_streamlocal_channel(socket_path).await?;
+            stats.note_connected();
             super::pump(socket, channel, socket_path, 0).await
         }
-        ForwardKind::Socks5 => handle_socks5(socket, client).await,
+        ForwardKind::Socks5 => handle_socks5(socket, client, handshake_timeout, stats).await,
     }
 }
 
 /// Completes a SOCKS5 handshake, then pumps the negotiated channel.
 async fn handle_socks5(
-    mut socket: tokio::net::TcpStream,
+    mut socket: TcpStream,
     client: Arc<dyn SshClientTrait>,
+    handshake_timeout: Duration,
+    stats: &TunnelStats,
 ) -> Result<()> {
     use super::socks;
 
-    let target = match socks::handshake(&mut socket).await {
+    let handshake = tokio::time::timeout(handshake_timeout, socks::handshake(&mut socket)).await;
+    let Ok(handshake) = handshake else {
+        tracing::warn!("SOCKS5 client did not finish the handshake in time");
+        return Ok(());
+    };
+    let target = match handshake {
         Ok(Ok(target)) => target,
         Ok(Err(refusal)) => {
             // The reply frame was already written by `handshake`; nothing further
@@ -388,6 +390,8 @@ async fn handle_socks5(
         }
     };
 
+    // Before the reply: a client that left by now does not undo the connection.
+    stats.note_connected();
     socks::write_reply(&mut socket, socks::REP_SUCCEEDED).await?;
     super::pump(socket, channel, &target.host, target.port).await
 }

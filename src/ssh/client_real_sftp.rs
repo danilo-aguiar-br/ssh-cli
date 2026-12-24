@@ -4,10 +4,15 @@
         /// # Errors
         /// Propagates transport errors returned by `disconnect`.
         pub async fn disconnect(&self) -> SshCliResult<()> {
-            let result = self
-                .session
-                .disconnect(russh::Disconnect::ByApplication, "closing", "en-US")
-                .await;
+            let goodbye =
+                self.session
+                    .disconnect(russh::Disconnect::ByApplication, "closing", "en-US");
+            // The message waits for room in the queue of the session. Leaving does not
+            // depend on it, so a stuck session must not hold the process.
+            let grace = Duration::from_millis(crate::constants::REMOTE_ABORT_GRACE_MS);
+            let result = tokio::time::timeout(grace, goodbye)
+                .await
+                .unwrap_or(Err(russh::Error::ConnectionTimeout));
             match result {
                 Ok(()) => {
                     tracing::info!("SSH session closed");
@@ -92,25 +97,30 @@
         /// than echoing the request back to the caller.
         ///
         /// # Errors
-        /// [`SshCliError::ChannelFailed`] when the server denies `tcpip-forward`
-        /// (commonly `AllowTcpForwarding no` in `sshd_config`).
+        /// [`SshCliError::RemoteRefused`] when the server denies `tcpip-forward`
+        /// (commonly `AllowTcpForwarding no` in `sshd_config`), and
+        /// [`SshCliError::ChannelFailed`] when the request gets no answer.
         pub async fn request_remote_forward(
             &self,
             address: &str,
             port: u16,
         ) -> SshCliResult<u16> {
+            // Before the request, because the first connection may arrive with its answer.
+            // One reverse tunnel per connection: a second address never loosens the first.
+            self.reverse_bind.get_or_init(|| address.to_owned());
             let allocated = self
                 .session
                 .tcpip_forward(address.to_string(), u32::from(port))
                 .await
-                .map_err(|e| {
-                    SshCliError::channel_src(
-                        format!(
-                            "server refused tcpip-forward for {address}:{port}; \
-                             check AllowTcpForwarding / GatewayPorts on the remote sshd"
-                        ),
+                .map_err(|e| match e {
+                    russh::Error::RequestDenied => SshCliError::RemoteRefused(format!(
+                        "tcpip-forward for {address}:{port}; \
+                         check AllowTcpForwarding / GatewayPorts on the remote sshd"
+                    )),
+                    e => SshCliError::channel_src(
+                        format!("tcpip-forward request for {address}:{port} failed"),
                         e,
-                    )
+                    ),
                 })?;
             // The server echoes 0 when it had nothing to allocate (a fixed port
             // request); reporting 0 to an agent would be unusable, so keep the
@@ -151,9 +161,14 @@
         ///
         /// # Errors
         /// Returns an error when the SFTP subsystem cannot be opened within the configured timeout.
-        pub async fn open_sftp(&self) -> SshCliResult<russh_sftp::client::SftpSession> {
-            crate::ssh::sftp_session::open_sftp_session(&self.session, self.cfg.timeout_ms.get())
-                .await
+        pub async fn open_sftp(&self) -> SshCliResult<crate::ssh::sftp_session::Sftp<'_>> {
+            crate::ssh::sftp_session::open_sftp_session(
+                &self.session,
+                self.open_session().await?,
+                self.cfg.timeout_ms.get(),
+                self.is_windows_server(),
+            )
+            .await
         }
 
         /// One-shot SFTP upload of a regular file (opens+closes subsystem).
@@ -166,15 +181,20 @@
             local: &std::path::Path,
             remote: &str,
         ) -> SshCliResult<TransferResult> {
-            let timeout = Duration::from_millis(self.cfg.timeout_ms.get());
-            tokio::time::timeout(timeout, async {
-                let sftp = self.open_sftp().await?;
-                let result = crate::ssh::sftp_session::upload_file(&sftp, local, remote).await;
-                crate::ssh::sftp_session::close_sftp(&sftp).await;
-                result
+            // Lives outside the deadline, so that an upload cut short can still remove its
+            // temporary file.
+            let mut opened = None;
+            let result = crate::ssh::sftp_session::under_timeout(self.cfg.timeout_ms.get(), async {
+                let uploads = opened.insert(crate::ssh::sftp_upload::Uploads::new(
+                    self.open_sftp().await?,
+                ));
+                uploads.upload_file(local, remote, false).await
             })
-            .await
-            .map_err(|_| SshCliError::SshTimeout(self.cfg.timeout_ms.get()))?
+            .await;
+            match opened {
+                Some(uploads) => uploads.finish(result).await,
+                None => result,
+            }
         }
 
         /// One-shot SFTP download of a regular file.
@@ -187,15 +207,15 @@
             remote: &str,
             local: &std::path::Path,
         ) -> SshCliResult<TransferResult> {
-            let timeout = Duration::from_millis(self.cfg.timeout_ms.get());
-            tokio::time::timeout(timeout, async {
+            crate::fs_perm::refuse_special_destination(local)?;
+            crate::ssh::sftp_session::under_timeout(self.cfg.timeout_ms.get(), async {
                 let sftp = self.open_sftp().await?;
-                let result = crate::ssh::sftp_session::download_file(&sftp, remote, local).await;
+                let result =
+                    crate::ssh::sftp_session::download_file(&sftp, remote, local, false).await;
                 crate::ssh::sftp_session::close_sftp(&sftp).await;
                 result
             })
             .await
-            .map_err(|_| SshCliError::SshTimeout(self.cfg.timeout_ms.get()))?
         }
 
         /// One-shot recursive SFTP upload tree.
@@ -208,16 +228,19 @@
             local_dir: &std::path::Path,
             remote_dir: &str,
         ) -> SshCliResult<TransferResult> {
-            let timeout = Duration::from_millis(self.cfg.timeout_ms.get());
-            tokio::time::timeout(timeout, async {
-                let sftp = self.open_sftp().await?;
-                let result =
-                    crate::ssh::sftp_session::upload_tree(&sftp, local_dir, remote_dir).await;
-                crate::ssh::sftp_session::close_sftp(&sftp).await;
-                result
+            // Outside the deadline, as in `sftp_upload`.
+            let mut opened = None;
+            let result = crate::ssh::sftp_session::under_timeout(self.cfg.timeout_ms.get(), async {
+                let uploads = opened.insert(crate::ssh::sftp_upload::Uploads::new(
+                    self.open_sftp().await?,
+                ));
+                crate::ssh::sftp_tree::upload_tree(uploads, local_dir, remote_dir).await
             })
-            .await
-            .map_err(|_| SshCliError::SshTimeout(self.cfg.timeout_ms.get()))?
+            .await;
+            match opened {
+                Some(uploads) => uploads.finish(result).await,
+                None => result,
+            }
         }
 
         /// One-shot recursive SFTP download tree.
@@ -230,16 +253,14 @@
             remote_dir: &str,
             local_dir: &std::path::Path,
         ) -> SshCliResult<TransferResult> {
-            let timeout = Duration::from_millis(self.cfg.timeout_ms.get());
-            tokio::time::timeout(timeout, async {
+            crate::ssh::sftp_session::under_timeout(self.cfg.timeout_ms.get(), async {
                 let sftp = self.open_sftp().await?;
                 let result =
-                    crate::ssh::sftp_session::download_tree(&sftp, remote_dir, local_dir).await;
+                    crate::ssh::sftp_tree::download_tree(&sftp, remote_dir, local_dir).await;
                 crate::ssh::sftp_session::close_sftp(&sftp).await;
                 result
             })
             .await
-            .map_err(|_| SshCliError::SshTimeout(self.cfg.timeout_ms.get()))?
         }
     }
 
@@ -258,12 +279,28 @@
             Self::run_command(self, cmd, max_chars, stdin_data).await
         }
 
+        async fn run_packed(
+            &mut self,
+            packed: PackedCommand,
+            max_chars: usize,
+        ) -> Result<ExecutionOutput, SshCliError> {
+            Self::run_packed(self, packed, max_chars).await
+        }
+
         async fn upload(
             &self,
             local: &Path,
             remote: &Path,
         ) -> Result<TransferResult, SshCliError> {
             Self::upload(self, local, remote).await
+        }
+
+        async fn upload_into(
+            &self,
+            local: &Path,
+            remote_dir: &Path,
+        ) -> Result<TransferResult, SshCliError> {
+            Self::upload_into(self, local, remote_dir).await
         }
 
         async fn download(
@@ -316,5 +353,29 @@
 
         async fn disconnect(&self) -> Result<(), SshCliError> {
             Self::disconnect(self).await
+        }
+
+        fn is_windows_server(&self) -> bool {
+            Self::is_windows_server(self)
+        }
+
+        fn remote_may_still_run(&self) -> bool {
+            Self::remote_may_still_run(self)
+        }
+
+        fn command_started(&self) -> bool {
+            Self::command_started(self)
+        }
+
+        fn is_closed(&self) -> bool {
+            self.session.is_closed()
+        }
+
+        fn set_abort_elevation(&mut self, elevation: crate::ssh::packing::Elevation) {
+            Self::set_abort_elevation(self, elevation);
+        }
+
+        fn take_partial_output(&mut self) -> Option<ExecutionOutput> {
+            Self::take_partial_output(self)
         }
     }

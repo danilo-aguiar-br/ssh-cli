@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{t, Message};
-use crate::errors::SshCliError;
+use crate::errors::{SshCliError, UnavailableService};
 
 /// Localizes the human line for a failure that carries no product error type.
 ///
@@ -95,7 +95,17 @@ pub fn localized_error_text(err: &SshCliError) -> Option<String> {
         SshCliError::SshTimeout(ms) | SshCliError::Timeout(ms) => Message::ErrorTimeout {
             detail: format!("{ms}ms"),
         },
+        SshCliError::Cancelled => Message::ErrorCancelled,
         SshCliError::FileNotFound(path) => Message::ErrorFileNotFound { path: path.clone() },
+        // The keyring and `secrets.key` replace each other, so the text names both.
+        SshCliError::Unavailable {
+            service: UnavailableService::Keyring,
+        } => Message::ErrorKeyringUnavailable {
+            key_file: crate::secrets::secrets_key_path()
+                .unwrap_or_else(|_| crate::constants::SECRETS_KEY_FILE_NAME.into())
+                .display()
+                .to_string(),
+        },
         SshCliError::Unavailable { service } => Message::ErrorUnavailable {
             service: service.slug().to_string(),
         },
@@ -111,10 +121,53 @@ pub fn localized_error_text(err: &SshCliError) -> Option<String> {
         SshCliError::NoActiveVps => Message::ErrorNoActiveVps,
         SshCliError::VpsNotFound(name) => Message::VpsNotFound { name: name.clone() },
         SshCliError::VpsDuplicate(name) => Message::VpsDuplicate { name: name.clone() },
-        // Untranslated variants (io, json, toml_*, broken_pipe, crypto, tls, …)
-        // keep the English Display: they are machine-facing plumbing, not
-        // operator prose.
+        SshCliError::RemoteRefused(detail) => Message::ErrorRemoteRefused {
+            detail: detail.clone(),
+        },
+        SshCliError::UploadUnfinished(cause) => Message::ErrorUploadUnfinished {
+            detail: localized_error_text(cause).unwrap_or_else(|| cause.to_string()),
+        },
+        SshCliError::ExitStatusMissing => Message::ErrorExitStatusMissing,
+        SshCliError::Io(e) => Message::ErrorIo {
+            detail: e.to_string(),
+        },
+        SshCliError::Tls { message, .. } => Message::ErrorTls {
+            detail: message.clone(),
+        },
+        SshCliError::Crypto { op } => Message::ErrorCrypto {
+            op: (*op).to_string(),
+        },
+        SshCliError::ChannelFailed { message, .. } => Message::ErrorChannel {
+            detail: message.clone(),
+        },
+        SshCliError::SudoDisabled => Message::ErrorSudoDisabled,
+        SshCliError::SuPasswordMissing => Message::ErrorSuPasswordMissing,
+        SshCliError::CommandTooLong { max, len } => Message::ErrorCommandTooLong {
+            max: *max,
+            len: *len,
+        },
+        // Untranslated variants (json, toml_*, domain, schema, xdg, generic) keep the
+        // English Display: they are machine-facing plumbing, not operator prose.
         _ => return None,
     };
     Some(t(msg))
+}
+
+/// Error of one host of a fleet: English in JSON, the language of the user in text.
+#[must_use]
+pub(crate) fn host_error_text(err: &SshCliError) -> String {
+    if crate::output::wants_json_errors() {
+        return err.to_string();
+    }
+    localized_error_text(err).unwrap_or_else(|| err.to_string())
+}
+
+/// Fixed phrase of a host row, under the same rule as [`host_error_text`].
+#[must_use]
+pub(crate) fn host_phrase(english: &str, translated: Message) -> String {
+    if crate::output::wants_json_errors() {
+        english.to_owned()
+    } else {
+        t(translated)
+    }
 }

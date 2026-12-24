@@ -28,11 +28,12 @@
 //! timing it, and the plaintext stays inside the `secrecy` wrappers.
 
 use super::auth::apply_auth;
-use crate::domain::{CharLimit, HostTag, SshHost, SshPort, SshUser, TimeoutMs};
-use crate::errors::SshCliError;
+use crate::domain::{utf8_path, CharLimit, HostTag, SshHost, SshPort, SshUser, TimeoutMs};
+use crate::errors::{SshCliError, SshCliResult};
+use crate::vps::config_io::expand_tilde;
 use crate::vps::model::VpsRecord;
 use secrecy::{ExposeSecret, SecretString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Secrets already read from stdin.
 ///
@@ -97,7 +98,7 @@ pub struct EditRequest {
     pub enable_sudo: bool,
     /// Enable SSH-over-TLS.
     pub tls: bool,
-    /// Disable SSH-over-TLS.
+    /// Disable SSH-over-TLS and remove the options that depend on it.
     pub no_tls: bool,
     /// New TLS SNI.
     pub tls_sni: Option<String>,
@@ -105,6 +106,8 @@ pub struct EditRequest {
     pub tls_client_cert: Option<PathBuf>,
     /// New mTLS client key path.
     pub tls_client_key: Option<PathBuf>,
+    /// New file with the only CAs to trust.
+    pub tls_ca: Option<PathBuf>,
     /// Tags to append (deduplicated, order preserved).
     pub tags: Vec<String>,
     /// Clear the tag list before appending.
@@ -123,6 +126,8 @@ pub struct EditRequest {
     pub no_tls_client_cert: bool,
     /// Remove the mTLS client key path.
     pub no_tls_client_key: bool,
+    /// Remove the CA file, which trusts the public CAs again.
+    pub no_tls_ca: bool,
 }
 
 impl EditRequest {
@@ -158,6 +163,7 @@ impl EditRequest {
             && self.tls_sni.is_none()
             && self.tls_client_cert.is_none()
             && self.tls_client_key.is_none()
+            && self.tls_ca.is_none()
             && self.tags.is_empty()
             && !self.clear_tags
             && !self.no_key
@@ -167,6 +173,15 @@ impl EditRequest {
             && !self.no_tls_sni
             && !self.no_tls_client_cert
             && !self.no_tls_client_key
+            && !self.no_tls_ca
+    }
+
+    /// True when the request gives a value to an option that only works over TLS.
+    pub(super) fn sets_tls_option(&self) -> bool {
+        self.tls_sni.is_some()
+            || self.tls_client_cert.is_some()
+            || self.tls_client_key.is_some()
+            || self.tls_ca.is_some()
     }
 }
 
@@ -179,8 +194,8 @@ impl EditRequest {
 ///
 /// # Errors
 /// [`SshCliError::InvalidArgument`] for an unparsable host, port, user, timeout
-/// or limit, a missing key file, or a clear that would leave the host with no
-/// authentication method.
+/// or limit, a missing key file, an invalid CA file, or a clear that would leave the
+/// host with no authentication method. [`SshCliError::FileNotFound`] for a missing CA file.
 pub fn apply_fields(
     record: &mut VpsRecord,
     request: &EditRequest,
@@ -198,7 +213,7 @@ pub fn apply_fields(
     apply_agent_socket(record, request, &mut updated)?;
     apply_limits(record, request, &mut updated)?;
     apply_elevation(record, request, secrets, &mut updated);
-    apply_tls(record, request, &mut updated);
+    apply_tls(record, request, &mut updated)?;
     apply_tags(record, request, &tags_before, &mut updated)?;
 
     Ok(updated)
@@ -247,21 +262,25 @@ fn apply_clears(record: &mut VpsRecord, request: &EditRequest, updated: &mut Vec
         mark_if_changed(updated, "su_password", record.su_password.is_some());
         record.su_password = None;
     }
-    if request.no_tls_sni {
+    if request.no_tls || request.no_tls_sni {
         mark_if_changed(updated, "tls_sni", record.tls_sni.is_some());
         record.tls_sni = None;
     }
-    if request.no_tls_client_cert {
+    if request.no_tls || request.no_tls_client_cert {
         mark_if_changed(updated, "tls_client_cert", record.tls_client_cert.is_some());
         record.tls_client_cert = None;
     }
-    if request.no_tls_client_key {
+    if request.no_tls || request.no_tls_client_key {
         mark_if_changed(updated, "tls_client_key", record.tls_client_key.is_some());
         record.tls_client_key = None;
     }
+    if request.no_tls || request.no_tls_ca {
+        mark_if_changed(updated, "tls_ca", record.tls_ca.is_some());
+        record.tls_ca = None;
+    }
     if request.no_key {
-        let had_key = record.key_path.is_some() || record.key_passphrase.is_some();
-        mark_if_changed(updated, "key_path", had_key);
+        mark_if_changed(updated, "key_path", record.key_path.is_some());
+        mark_if_changed(updated, "key_passphrase", record.key_passphrase.is_some());
         record.key_path = None;
         record.key_passphrase = None;
     }
@@ -298,7 +317,7 @@ fn apply_agent_socket(
     updated: &mut Vec<&'static str>,
 ) -> Result<(), SshCliError> {
     if let Some(sock) = &request.agent_socket {
-        let socket = sock.to_string_lossy().into_owned();
+        let socket = utf8_path(sock, "agent_socket").map_err(invalid)?.to_owned();
         let differs = record.agent_socket.as_deref() != Some(socket.as_str());
         mark_if_changed(updated, "agent_socket", differs);
         record.agent_socket = Some(socket);
@@ -382,8 +401,28 @@ fn apply_elevation(
     }
 }
 
-/// Applies the TLS switch, SNI and the mTLS pair.
-fn apply_tls(record: &mut VpsRecord, request: &EditRequest, updated: &mut Vec<&'static str>) {
+/// Value of `--tls-ca` as the registry stores it, once its certificates were read.
+///
+/// A relative path would name another file, and so trust another CA, in a run that starts
+/// in another folder.
+///
+/// # Errors
+/// [`SshCliError::FileNotFound`] for a missing file, and [`SshCliError::InvalidArgument`]
+/// for a path that is not UTF-8 or a file without valid certificates.
+pub(in crate::vps) fn checked_tls_ca(path: &Path) -> SshCliResult<String> {
+    let path = expand_tilde(utf8_path(path, "tls_ca").map_err(invalid)?);
+    let path = std::path::absolute(path).map_err(|e| invalid(format!("tls_ca: {e}")))?;
+    crate::tls::check_root_ca(&path)?;
+    let path = utf8_path(&path, "tls_ca").map_err(invalid)?;
+    Ok(path.to_owned())
+}
+
+/// Applies the TLS switch, SNI, the mTLS pair and the CA.
+fn apply_tls(
+    record: &mut VpsRecord,
+    request: &EditRequest,
+    updated: &mut Vec<&'static str>,
+) -> Result<(), SshCliError> {
     let tls = match (request.tls, request.no_tls) {
         (true, _) => Some(true),
         (false, true) => Some(false),
@@ -402,17 +441,27 @@ fn apply_tls(record: &mut VpsRecord, request: &EditRequest, updated: &mut Vec<&'
         record.tls_sni = Some(sni.clone());
     }
     if let Some(cert) = &request.tls_client_cert {
-        let cert = cert.to_string_lossy().into_owned();
+        let cert = utf8_path(cert, "tls_client_cert")
+            .map_err(invalid)?
+            .to_owned();
         let differs = record.tls_client_cert.as_deref() != Some(cert.as_str());
         mark_if_changed(updated, "tls_client_cert", differs);
         record.tls_client_cert = Some(cert);
     }
     if let Some(key) = &request.tls_client_key {
-        let key = key.to_string_lossy().into_owned();
+        let key = utf8_path(key, "tls_client_key")
+            .map_err(invalid)?
+            .to_owned();
         let differs = record.tls_client_key.as_deref() != Some(key.as_str());
         mark_if_changed(updated, "tls_client_key", differs);
         record.tls_client_key = Some(key);
     }
+    if let Some(ca) = &request.tls_ca {
+        let ca = checked_tls_ca(ca)?;
+        mark_if_changed(updated, "tls_ca", record.tls_ca.as_ref() != Some(&ca));
+        record.tls_ca = Some(ca);
+    }
+    Ok(())
 }
 
 /// Appends `--tag` values and reports `tags` once when the list differs from
@@ -438,9 +487,21 @@ fn apply_tags(
 /// Validates TLS options exactly as a connect would build them.
 ///
 /// # Errors
-/// [`SshCliError::Tls`] when SNI is empty or only half of the mTLS pair is set.
+/// [`SshCliError::Tls`] when SNI is empty or only half of the mTLS pair is set, and
+/// [`SshCliError::InvalidArgument`] for a TLS option in a host that connects without TLS.
 pub fn validate_tls(record: &VpsRecord) -> Result<(), SshCliError> {
     if !record.tls {
+        let has_option = record.tls_sni.is_some()
+            || record.tls_client_cert.is_some()
+            || record.tls_client_key.is_some()
+            || record.tls_ca.is_some();
+        if has_option {
+            return Err(SshCliError::InvalidArgument(
+                "--tls-sni, --tls-client-cert, --tls-client-key and --tls-ca do nothing while TLS \
+                 is off; add --tls (in an imported file, set `tls` to true)"
+                    .into(),
+            ));
+        }
         return Ok(());
     }
     let sni = record

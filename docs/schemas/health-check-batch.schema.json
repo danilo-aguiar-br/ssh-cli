@@ -22,12 +22,12 @@
     },
     "agent_shape": {
       "type": "object",
-      "description": "Present only when a global shaping flag (--select, --filter, --limit, --sort, --dedupe-by, --count-only, --truncate-content or --max-output-bytes) reduced this envelope. It reports what the reduction did to the `results` array.",
+      "description": "Present only when a global shaping flag (--select, --filter, --limit, --sort, --dedupe-by, --count-only, --truncate-content or --max-output-bytes) was passed. It reports what the reduction did to the `results` array.",
       "required": ["input_count", "output_count", "dropped"],
       "properties": {
         "input_count": { "type": "integer", "minimum": 0, "description": "items in the array before shaping" },
         "output_count": { "type": "integer", "minimum": 0, "description": "items left after shaping" },
-        "dropped": { "type": "integer", "minimum": 0, "description": "items removed by --filter, --limit or --dedupe-by" },
+        "dropped": { "type": "integer", "minimum": 0, "description": "items removed by --filter, --limit, --dedupe-by or --max-output-bytes" },
         "content_truncated": { "type": "boolean", "description": "true when --truncate-content shortened at least one string" },
         "output_truncated": { "type": "boolean", "description": "true when --max-output-bytes dropped items to fit the byte budget" }
       }
@@ -45,8 +45,10 @@
         "properties": {
           "name": { "type": "string" },
           "status": { "type": "string", "enum": ["ok", "error"] },
-          "latency_ms": { "type": ["integer", "null"], "description": "Round-trip time in milliseconds; a host whose connection failed reports 0 together with status `error`" },
-          "error": { "type": "string" }
+          "latency_ms": { "type": ["integer", "null"], "description": "Time in milliseconds, up to the failure when status is `error`; absent for a host that was not attempted or whose probe a second signal stopped" },
+          "error": { "type": "string", "description": "Always English; branch on error_code" },
+          "error_code": { "type": "string", "description": "Stable code of the failure, the same set as error-envelope.schema.json plus `not_attempted`. Present only when status is `error`. `not_attempted` is a host `--fail-fast` left out; a host left out by a signal is `cancelled`." },
+          "retryable": { "type": "boolean", "description": "Whether repeating only this host may succeed. Present only when status is `error`." }
         }
       }
     }

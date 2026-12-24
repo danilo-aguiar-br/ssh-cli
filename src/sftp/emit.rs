@@ -42,15 +42,7 @@ pub(crate) fn emit_transfer(
     recursive: bool,
 ) -> anyhow::Result<()> {
     if json {
-        output::print_sftp_transfer_json(
-            direction,
-            target,
-            local,
-            remote,
-            result.bytes_transferred,
-            result.duration_ms,
-            recursive,
-        )?;
+        output::print_sftp_transfer_json(direction, target, local, remote, &result, recursive)?;
     } else {
         let msg = if direction == "upload" {
             Message::SftpUploadCompleted {
@@ -64,6 +56,11 @@ pub(crate) fn emit_transfer(
             }
         };
         output::try_print_success(&i18n::t(msg))?;
+        if result.skipped > 0 {
+            output::try_print_success(&i18n::t(Message::TransferSkipped {
+                count: result.skipped,
+            }))?;
+        }
     }
     Ok(())
 }

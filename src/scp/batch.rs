@@ -1,39 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Multi-file and multi-host SCP batch paths (G-COMP-06c).
 //!
-//! Workload: **I/O-bound**. Multi-host uses [`crate::concurrency::map_bounded`]
+//! Workload: **I/O-bound**. Multi-host uses [`crate::concurrency::map_bounded_with`]
 //! (one permit = one SSH session). Multi-file on one host reuses one session
 //! (G-PAR-47). Secrets stay in [`super::ScpOptions`] as [`secrecy::SecretString`].
 #![forbid(unsafe_code)]
 
-use super::{apply_scp_options, HostScpResult, ScpOptions};
-use crate::errors::SshCliError;
+use super::{apply_scp_options, connect_host, HostScpResult, ScpOptions};
+use crate::errors::{HostVerdict, SshCliError, SshCliResult};
 use crate::output;
-use crate::ssh::client::{SshClient, SshClientTrait};
+use crate::ssh::client::SshClientTrait;
+use crate::ssh::remote_platform::remote_basename;
+use crate::ssh::scp_wire::scp_file_name;
+use crate::ssh::sftp_path::{ensure_distinct_names, local_download_path, remote_str};
 use crate::vps;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
 
-/// Joins a **remote** SCP directory with a basename using the SSH wire separator.
-///
-/// B6: `Path::join` uses the *host* separator, so on Windows it produces
-/// `dir\file`. That string is handed to a POSIX shell on the far side, where `\`
-/// is an escape character and not a directory boundary — the upload silently
-/// lands in the wrong place (or creates a file with a backslash in its name).
-/// Remote paths are always `/`-separated regardless of where the CLI runs.
-pub(crate) fn join_remote_scp(remote_dir: &Path, base: &str) -> PathBuf {
-    let dir = remote_dir.to_string_lossy().into_owned();
-    if dir.is_empty() || dir == "." {
-        return PathBuf::from(base);
-    }
-    if dir.ends_with('/') {
-        PathBuf::from(format!("{dir}{base}"))
-    } else {
-        PathBuf::from(format!("{dir}/{base}"))
-    }
-}
+/// Name used when a path has no final component.
+const FALLBACK_FILE_NAME: &str = "file";
 
 /// Drives every future to completion concurrently, preserving input order.
 ///
@@ -65,7 +52,28 @@ async fn join_window<T>(mut futures: Vec<Pin<Box<dyn Future<Output = T> + Send +
     slots.into_iter().flatten().collect()
 }
 
-pub(crate) async fn validate_local_upload_sources(sources: &[PathBuf]) -> anyhow::Result<()> {
+/// Refuses remote paths that would reach the server with another name, before connecting.
+pub(crate) fn validate_remote_sources(remotes: &[PathBuf]) -> SshCliResult<()> {
+    remotes
+        .iter()
+        .try_for_each(|remote| remote_str(remote).map(drop))
+}
+
+/// Refuses downloads that would replace one another in the local folder.
+///
+/// The names follow the rules of the server, so call it once connected.
+pub(crate) fn ensure_distinct_downloads(remotes: &[PathBuf], windows: bool) -> SshCliResult<()> {
+    ensure_distinct_names(remotes.iter().filter_map(|remote| {
+        // A Windows path without a file name is refused later, with its own message.
+        remote_basename(remote, windows)
+            .or_else(|| (!windows).then(|| FALLBACK_FILE_NAME.to_owned()))
+    }))
+}
+
+/// Checks, before connecting, that every source is a regular file, that no two share a
+/// final name, and that the names and the remote folder can be sent as they are.
+pub(crate) async fn validate_upload(sources: &[PathBuf], remote_dir: &Path) -> anyhow::Result<()> {
+    remote_str(remote_dir)?;
     for local in sources {
         let meta = tokio::fs::metadata(local).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -84,6 +92,11 @@ pub(crate) async fn validate_local_upload_sources(sources: &[PathBuf]) -> anyhow
             return Err(SshCliError::FileNotFound(local.display().to_string()).into());
         }
     }
+    let names: Vec<&str> = sources
+        .iter()
+        .map(|local| scp_file_name(local, false))
+        .collect::<SshCliResult<_>>()?;
+    ensure_distinct_names(names)?;
     Ok(())
 }
 
@@ -95,7 +108,7 @@ pub(crate) async fn run_scp_multi_file_upload(
     config_override: Option<PathBuf>,
     opts: ScpOptions,
 ) -> anyhow::Result<()> {
-    validate_local_upload_sources(&sources).await?;
+    validate_upload(&sources, remote_dir).await?;
     let mut record = vps::find_by_name(config_override.as_deref(), vps_name)?
         .ok_or_else(|| SshCliError::VpsNotFound(vps_name.to_string()))?;
     apply_scp_options(&mut record, &opts);
@@ -111,8 +124,7 @@ pub(crate) async fn run_scp_multi_file_upload(
         "multi-file scp upload (one session)"
     );
 
-    let cfg = vps::build_connection_config(&record, Some(&path), replace);
-    let client: Box<dyn SshClientTrait> = <SshClient as SshClientTrait>::connect(cfg).await?;
+    let client = connect_host(&record, &path, replace).await?;
     // G-PAR-47 / G-O4: session reuse; optional parallel channels via scp_file_concurrency.
     let host_results =
         multi_file_upload_on_session(client.as_ref(), &sources, remote_dir, None).await;
@@ -188,14 +200,7 @@ fn push_cancelled_upload_remainder(
 
 /// Shared cancelled batch row (G5/G17 — machine-readable cancel, not a short vec).
 pub(crate) fn cancelled_host_scp(name: String, local: Option<String>) -> HostScpResult {
-    HostScpResult {
-        name,
-        ok: false,
-        bytes: None,
-        duration_ms: None,
-        local,
-        error: Some(crate::constants::OPERATION_CANCELLED_MSG.to_string()),
-    }
+    HostScpResult::failed(name, local, &SshCliError::Cancelled)
 }
 
 async fn upload_one(
@@ -211,29 +216,7 @@ async fn upload_one(
     if crate::signals::should_stop() {
         return cancelled_host_scp(label, Some(local.display().to_string()));
     }
-    let base = local
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
-    let remote = join_remote_scp(remote_dir, &base);
-    match client.upload(local, &remote).await {
-        Ok(t) => HostScpResult {
-            name: label,
-            ok: true,
-            bytes: Some(t.bytes_transferred),
-            duration_ms: Some(t.duration_ms),
-            local: Some(local.display().to_string()),
-            error: None,
-        },
-        Err(e) => HostScpResult {
-            name: label,
-            ok: false,
-            bytes: None,
-            duration_ms: None,
-            local: Some(local.display().to_string()),
-            error: Some(e.to_string()),
-        },
-    }
+    HostScpResult::from_transfer(label, local, client.upload_into(local, remote_dir).await)
 }
 
 /// G-PAR-37 + G-PAR-47: single-host multi-file download — **one** SSH session.
@@ -244,6 +227,7 @@ pub(crate) async fn run_scp_multi_file_download(
     config_override: Option<PathBuf>,
     opts: ScpOptions,
 ) -> anyhow::Result<()> {
+    validate_remote_sources(&remotes)?;
     // Destination must be a directory (or non-existent path we treat as dir name).
     let dest_meta = tokio::fs::metadata(local_dir).await;
     match dest_meta {
@@ -277,12 +261,31 @@ pub(crate) async fn run_scp_multi_file_download(
         "multi-file scp download (one session)"
     );
 
-    let cfg = vps::build_connection_config(&record, Some(&path), replace);
-    let client: Box<dyn SshClientTrait> = <SshClient as SshClientTrait>::connect(cfg).await?;
+    let client = connect_host(&record, &path, replace).await?;
+    if let Err(e) = ensure_distinct_downloads(&remotes, client.is_windows_server()) {
+        let _ = client.disconnect().await;
+        return Err(e.into());
+    }
     let host_results =
         multi_file_download_on_session(client.as_ref(), &remotes, local_dir, None).await;
     let _ = client.disconnect().await;
     finish_scp_results("download", host_results, limit, json)
+}
+
+/// Downloads one file into `local_dir`, under its remote name.
+async fn download_one(
+    client: &dyn SshClientTrait,
+    remote: &Path,
+    local_dir: &Path,
+    label: String,
+) -> HostScpResult {
+    let windows = client.is_windows_server();
+    match local_download_path(local_dir, remote, windows, FALLBACK_FILE_NAME) {
+        Ok(local) => {
+            HostScpResult::from_transfer(label, &local, client.download(remote, &local).await)
+        }
+        Err(e) => HostScpResult::failed(label, None, &e),
+    }
 }
 
 /// Serial multi-file download on an already-open session (G-PAR-47 testable).
@@ -310,45 +313,28 @@ pub(crate) async fn multi_file_download_on_session(
             }
             break;
         }
-        let base = remote
-            .file_name()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("file"));
-        let local = local_dir.join(base);
-        match client.download(remote, &local).await {
-            Ok(t) => host_results.push(HostScpResult {
-                name: label,
-                ok: true,
-                bytes: Some(t.bytes_transferred),
-                duration_ms: Some(t.duration_ms),
-                local: Some(local.display().to_string()),
-                error: None,
-            }),
-            Err(e) => host_results.push(HostScpResult {
-                name: label,
-                ok: false,
-                bytes: None,
-                duration_ms: None,
-                local: Some(local.display().to_string()),
-                error: Some(e.to_string()),
-            }),
-        }
+        host_results.push(download_one(client, remote, local_dir, label).await);
     }
     debug_assert_eq!(host_results.len(), remotes.len());
     host_results
 }
 
-/// B4: rows for hosts `map_bounded` never admitted (`--fail-fast`, cancel).
-const HOST_NOT_ATTEMPTED: &str = "not attempted (fan-out admission stopped)";
-
+/// B4: row of a host the fan-out never admitted (`--fail-fast` or a signal).
+///
+/// A signal outranks `--fail-fast`: whoever sent it does not want a repetition.
 fn not_attempted_host_scp(name: String) -> HostScpResult {
+    let verdict = if crate::signals::should_stop() {
+        HostVerdict::CANCELLED
+    } else {
+        HostVerdict::NOT_ATTEMPTED
+    };
     HostScpResult {
-        name,
-        ok: false,
-        bytes: None,
-        duration_ms: None,
-        local: None,
-        error: Some(HOST_NOT_ATTEMPTED.to_owned()),
+        error: Some(crate::i18n::host_phrase(
+            "not attempted (fan-out admission stopped)",
+            crate::i18n::Message::HostNotAttempted,
+        )),
+        verdict: Some(verdict),
+        ..cancelled_host_scp(name, None)
     }
 }
 
@@ -391,12 +377,13 @@ pub(crate) fn finish_scp_results(
 
 /// Places fan-out outcomes back on their requested host slot, in `names` order.
 ///
-/// B4: `map_bounded` returns nothing for indices it never admitted, so the caller
+/// B4: the fan-out returns nothing for indices it never admitted, so the caller
 /// must reconstruct them from the requested host list; `missing` builds the row.
+/// `cancelled` builds the row of a task that a second signal aborted.
 fn slot_by_host<R>(
     results: Vec<crate::concurrency::IndexedResult<R>>,
     names: &[String],
-    on_join_error: impl Fn(String, String) -> R,
+    cancelled: impl Fn(String) -> R,
     missing: impl Fn(String) -> R,
 ) -> Vec<R> {
     let mut slots: Vec<Option<R>> = (0..names.len()).map(|_| None).collect();
@@ -407,12 +394,11 @@ fn slot_by_host<R>(
         let row = match r.outcome {
             Ok(value) => value,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(e) => on_join_error(
+            Err(_) => cancelled(
                 names
                     .get(r.index)
                     .cloned()
                     .unwrap_or_else(|| format!("task-{}", r.index)),
-                e.to_string(),
             ),
         };
         match slots.get_mut(r.index) {
@@ -432,7 +418,7 @@ fn slot_by_host<R>(
     out
 }
 
-/// Flatten `map_bounded` of `Vec<HostScpResult>` per host (G-PAR-48).
+/// Flattens the fan-out of one `Vec<HostScpResult>` per host (G-PAR-48).
 pub(crate) fn finish_scp_nested_batch(
     direction: &'static str,
     results: Vec<crate::concurrency::IndexedResult<Vec<HostScpResult>>>,
@@ -443,16 +429,7 @@ pub(crate) fn finish_scp_nested_batch(
     let per_host = slot_by_host(
         results,
         names,
-        |name, err| {
-            vec![HostScpResult {
-                name,
-                ok: false,
-                bytes: None,
-                duration_ms: None,
-                local: None,
-                error: Some(err),
-            }]
-        },
+        |name| vec![cancelled_host_scp(name, None)],
         |name| vec![not_attempted_host_scp(name)],
     );
     let host_results: Vec<HostScpResult> = per_host.into_iter().flatten().collect();
@@ -487,14 +464,7 @@ pub(crate) fn finish_scp_batch(
     let host_results = slot_by_host(
         results,
         names,
-        |name, err| HostScpResult {
-            name,
-            ok: false,
-            bytes: None,
-            duration_ms: None,
-            local: None,
-            error: Some(err),
-        },
+        |name| cancelled_host_scp(name, None),
         not_attempted_host_scp,
     );
     let failures = host_results.iter().filter(|h| !h.ok).count();
@@ -516,53 +486,4 @@ pub(crate) fn finish_scp_batch(
         ),
     )?;
     Ok(())
-}
-
-#[cfg(test)]
-mod remote_path_tests {
-    use super::*;
-
-    /// B6: the remote separator is `/` on every host OS. `Path::join` would emit
-    /// `\` on Windows and the POSIX shell on the far side would read it as an
-    /// escape, not a directory boundary.
-    #[test]
-    fn remote_join_always_uses_forward_slash() {
-        let joined = join_remote_scp(Path::new("/srv/incoming"), "report.csv");
-        assert_eq!(joined.to_string_lossy(), "/srv/incoming/report.csv");
-        assert!(!joined.to_string_lossy().contains('\\'));
-    }
-
-    #[test]
-    fn remote_join_does_not_double_separator() {
-        assert_eq!(
-            join_remote_scp(Path::new("/srv/incoming/"), "a.txt").to_string_lossy(),
-            "/srv/incoming/a.txt"
-        );
-    }
-
-    #[test]
-    fn remote_join_relative_and_dot_dirs() {
-        assert_eq!(
-            join_remote_scp(Path::new("uploads"), "a.txt").to_string_lossy(),
-            "uploads/a.txt"
-        );
-        assert_eq!(
-            join_remote_scp(Path::new("."), "a.txt").to_string_lossy(),
-            "a.txt"
-        );
-        assert_eq!(
-            join_remote_scp(Path::new(""), "a.txt").to_string_lossy(),
-            "a.txt"
-        );
-    }
-
-    /// A Windows-shaped local dir string still crosses the wire as typed: we must
-    /// not *introduce* a backslash, and we must not rewrite the caller's path.
-    #[test]
-    fn remote_join_preserves_caller_path_text() {
-        assert_eq!(
-            join_remote_scp(Path::new("/tmp/dir with space"), "b c.txt").to_string_lossy(),
-            "/tmp/dir with space/b c.txt"
-        );
-    }
 }

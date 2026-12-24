@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danilo-aguiar-br/ssh-cli/docs/schemas/tunnel-closed.schema.json",
   "title": "tunnel closed JSON",
-  "description": "Structured stdout payload emitted when `ssh-cli tunnel ... --json` stops serving (G-TUN-R07). Emitted on every ending, including the clean deadline path. Before this event three very different endings shared exit 0 — deadline reached, signal received, and a fatal accept error that broke the loop early — so a tunnel that died three seconds into a five-minute deadline was indistinguishable from one that served its full lifetime.",
+  "description": "Structured stdout payload emitted when `ssh-cli tunnel ... --json` stops serving (G-TUN-R07). Emitted on every ending after tunnel-listening.schema.json, including the clean deadline path, so a tunnel that died three seconds into a five-minute deadline is distinguishable from one that served its full lifetime. A failure before the port opened prints neither event on stdout, only the error envelope on stderr.",
   "type": "object",
   "additionalProperties": true,
   "required": [
@@ -19,7 +19,7 @@
   "properties": {
     "ok": {
       "type": "boolean",
-      "description": "True when the tunnel served its full lifetime; false when it stopped on a fatal accept error (the process still exits 0 because the bind succeeded)"
+      "description": "False when a fatal accept error or the loss of the SSH connection cut the tunnel short; the process then exits 74. True on the deadline and on a signal."
     },
     "event": {
       "type": "string",
@@ -34,9 +34,10 @@
       "enum": [
         "deadline",
         "signal",
-        "accept_error"
+        "accept_error",
+        "session_closed"
       ],
-      "description": "Why the tunnel stopped: `deadline` = --timeout-ms elapsed after a successful bind; `signal` = SIGINT/SIGTERM, after which the process exits 130 or 143 following this event; `accept_error` = the accept loop hit a fatal error and stopped early"
+      "description": "Why the tunnel stopped: `deadline` = --timeout-ms elapsed after a successful bind; `signal` = SIGINT/SIGTERM/SIGHUP, after which the process exits 129, 130 or 143 following this event; `accept_error` = the listener failed: the local accept loop hit a fatal error or, under `reverse`, the server stopped delivering connections, exit 74; `session_closed` = the SSH connection behind the tunnel was lost, exit 74. After the last two, the error envelope on stderr says whether to retry."
     },
     "mode": {
       "type": "string",
@@ -51,7 +52,7 @@
     },
     "bind": {
       "type": "string",
-      "description": "Effective bind address that was served — the local one for `local`/`socks5`/`streamlocal`, the address requested from the server for `reverse`"
+      "description": "Address of the listener: the local one that was opened for `local`/`socks5`/`streamlocal`, the one requested from the server for `reverse`, which the server may widen"
     },
     "local_port": {
       "type": "integer",
@@ -62,7 +63,12 @@
     "forwards_served": {
       "type": "integer",
       "minimum": 0,
-      "description": "Connections accepted and forwarded during the tunnel's lifetime (G-TUN-R11). Answers the most basic diagnostic question: did anything ever connect? Zero distinguishes a client misconfiguration from a tunnel fault"
+      "description": "Connections handed to a forward during the tunnel's lifetime (G-TUN-R11), including those counted in `forwards_failed`. Answers the most basic diagnostic question: did anything ever connect? Zero distinguishes a client misconfiguration from a tunnel fault"
+    },
+    "forwards_failed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Those of `forwards_served` that never reached the destination: the server refused the channel, the port or socket was closed or did not answer before the tunnel ended, or the SOCKS5 request was not completed. One that broke after it was joined is not counted. Absent in events written before 0.5.7"
     },
     "capacity_waits": {
       "type": "integer",

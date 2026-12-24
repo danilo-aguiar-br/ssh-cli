@@ -19,6 +19,9 @@ pub(super) fn pt(msg: &Message) -> String {
     match msg {
         Message::VpsRegistryEmpty => "Nenhum VPS cadastrado.".to_string(),
         Message::VpsAdded { name } => format!("VPS '{name}' adicionada com sucesso."),
+        Message::VpsAddedWithNewKey { name, key_file } => {
+            format!("VPS '{name}' adicionada com sucesso. Chave principal criada em {key_file}")
+        }
         Message::VpsRemoved { name } => format!("VPS '{name}' removida com sucesso."),
         Message::VpsDuplicate { name } => format!("VPS '{name}' já está cadastrada."),
         Message::VpsNotFound { name } => format!("VPS '{name}' não encontrada."),
@@ -33,10 +36,38 @@ pub(super) fn pt(msg: &Message) -> String {
             format!("Chave do host remoto mudou: {detail}")
         }
         Message::ErrorTimeout { detail } => format!("Operação excedeu o tempo limite: {detail}"),
+        Message::ErrorCancelled => "Operação cancelada por sinal".to_string(),
+        Message::ErrorUploadUnfinished { detail } => {
+            format!("{detail}; o arquivo no servidor já pode ter mudado")
+        }
         Message::ErrorFileNotFound { path } => format!("Arquivo não encontrado: {path}"),
         Message::ErrorUnavailable { service } => format!("Serviço indisponível: {service}"),
+        Message::ErrorKeyringUnavailable { key_file } => format!(
+            "Primary-key indisponível: o cofre do sistema não respondeu. Destranque ou inicie o \
+             cofre, ou use a chave em {key_file} sem --use-keyring; se esse arquivo sumiu, \
+             restaure-o"
+        ),
         Message::ErrorSoftware { op } => {
             format!("Falha interna em {op}; repetir a operação não resolve")
+        }
+        Message::ErrorRemoteRefused { detail } => {
+            format!("O servidor recusou a operação: {detail}")
+        }
+        Message::ErrorExitStatusMissing => {
+            "O comando remoto terminou sem código de saída.".to_string()
+        }
+        Message::ErrorIo { detail } => format!("Erro de leitura ou gravação: {detail}"),
+        Message::ErrorTls { detail } => format!("Erro de TLS: {detail}"),
+        Message::ErrorCrypto { op } => format!("Falha na operação de criptografia: {op}"),
+        Message::ErrorChannel { detail } => format!("Falha no canal SSH: {detail}"),
+        Message::ErrorSudoDisabled => {
+            "sudo e su estão desativados para este host (disable_sudo).".to_string()
+        }
+        Message::ErrorSuPasswordMissing => {
+            "Senha do su não configurada; use `vps edit --su-password-stdin`.".to_string()
+        }
+        Message::ErrorCommandTooLong { max, len } => {
+            format!("Comando longo demais: {len} caracteres; o limite é {max} (max_command_chars)")
         }
         Message::ErrorPartialFailure { detail } => format!("Falha parcial: {detail}"),
         Message::ErrorInvalidArgument { detail } => format!("Argumento inválido: {detail}"),
@@ -46,6 +77,30 @@ pub(super) fn pt(msg: &Message) -> String {
                 .to_string()
         }
         Message::ErrorUnexpected { detail } => format!("Erro inesperado: {detail}"),
+        Message::WarningPrefix => "aviso".to_string(),
+        Message::PasswordOnArgvWarning => {
+            "um valor com cara de senha foi passado na linha de comando (visível na lista de \
+             processos); prefira --*-stdin"
+                .to_string()
+        }
+        Message::TimeoutLooksLikeSeconds { timeout } => format!(
+            "--timeout {timeout} são só {timeout}ms (< 1s); a intenção era segundos? \
+             Use, por exemplo, --timeout 5000 para 5s"
+        ),
+        Message::WorkMayBeDone => {
+            "parte do trabalho pode ter sido feita; confira antes de repetir o comando".to_string()
+        }
+        Message::RemoteMayStillRun => {
+            "o comando remoto pode continuar em execução; confira o servidor antes de repetir"
+                .to_string()
+        }
+        Message::HostNotAttempted => "não iniciado: a execução parou antes deste host".to_string(),
+        Message::HostStepsNotRun => "; os passos seguintes não rodaram".to_string(),
+        Message::OutputNotUtf8 => {
+            "a saída tinha bytes fora de UTF-8, que foram substituídos; \
+             use --json para receber os bytes originais"
+                .to_string()
+        }
         Message::VpsEdited { name } => format!("VPS '{name}' editada."),
         Message::VpsRenamed { from, to } => format!("VPS '{from}' renomeada para '{to}'."),
         Message::ExportCompleted { path } => format!("exportado para {path}"),
@@ -69,6 +124,9 @@ pub(super) fn pt(msg: &Message) -> String {
         }
         Message::SftpDownloadCompleted { bytes, ms } => {
             format!("Download SFTP concluído: {bytes} bytes em {ms}ms")
+        }
+        Message::TransferSkipped { count } => {
+            format!("Itens pulados (links, FIFOs e dispositivos): {count}")
         }
         Message::SftpFsOpDone { op, path, ms } => {
             format!("sftp {op} concluído: {path} ({ms}ms)")

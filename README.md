@@ -13,7 +13,7 @@
 
 - Read this document in [Portuguese (pt-BR)](README.pt-BR.md)
 - Install with `cargo install ssh-cli --locked` and verify with `ssh-cli --version`
-- Current version is `0.5.6` with minimum supported Rust version (MSRV) `1.89`
+- Current version is `0.5.7` with minimum supported Rust version (MSRV) `1.89`
 - Map the product for LLMs in [llms.txt](llms.txt) and [llms-full.txt](llms-full.txt)
 - Jump to [Quick Start](#quick-start), [Documentation](#documentation) or the [Cookbook](docs/COOKBOOK.md)
 
@@ -29,11 +29,46 @@
 
 
 ## Why ssh-cli?
+### Goals the CLI serves for an agent
+- Fewer tokens and less cost: `--select`, `--filter`, `--limit` and `--count-only` cut the answer before it reaches the model
+- Fewer errors: typed exit codes, a stable `error_code`, `retryable` and `--dry-run` replace guessing from prose
+- Fewer hallucinations: `commands` and `schema` publish the real surface, so nothing depends on memory
+- Less time and latency: one process connects, runs, answers and dies, and `--step` reuses one session
+- More operations per call: `--all`, `--hosts` and `--tags` reach the whole fleet at once
+- Shorter lead time from request to conclusion, with a faster, more effective and more accurate agent
+
 ### Replace long-lived SSH processes with a die-after-run binary
 - Avoid resident processes that hold sockets and RAM between tasks
 - Register multi-host credentials once, with at-rest encryption and atomic writes
 - Trust host keys through trust on first use (TOFU) `known_hosts` instead of always-trust
 - Route errors with sysexits codes that agents classify reliably
+
+
+## What's New in 0.5.7
+- `exec` sends the command text as you wrote it, with no `sh -c` wrapper, and the shell of the server interprets it
+- A timeout, SIGINT or SIGTERM, and on Linux also SIGHUP, ends the remote command, first with TERM and then with KILL, and on an OpenSSH server on Unix it also reaches `sudo-exec` and `su-exec`
+- The text the command had already produced is no longer lost: it goes to stdout before the error, with `exit_code` `null`, and with `truncated_stdout` and `truncated_stderr` `true` unless the server had already reported the end of the output
+- A command that started and was cut by the deadline, a signal or a lost session always has `retryable: false`, because part of its work may be done, and the error adds `remote_process_may_be_running: true` when the server does not confirm the end
+- Exit 74 alone no longer means that a repetition helps: a full disk, a denied permission and a refusal by the server (`remote_refused`) come with `retryable: false`
+- Each host that fails in a fleet carries `error_code` and `retryable`, so an agent repeats only the hosts that are worth it, and text mode shows each error in the chosen language
+- `sudo-exec` and `su-exec` send the password only after a marker that the server prints, so a forced command that ignores the requested one no longer receives it, and the call fails
+- An RSA private key of 2048 bits or more now logs in, and so does an encrypted key in the PKCS#8 format
+- `--password`, `--key` or `--use-agent` on the command line no longer falls back to the stored credentials
+- An OS keyring that does not answer exits 69 instead of leading to a second key, and `secrets status` says `plaintext` while any stored secret is in clear text
+- `secrets init --force` keeps a key that opens the registry at every moment, even when it is interrupted
+- On Linux and macOS a `config.toml` that is a link of your own stays a link and a save writes to the file it points to, while `secrets init --force` exits 64 when `secrets.key` is a link
+- `sftp upload` of a new file uses a temporary name and a rename, `sftp-transfer` counts what a tree left out in `skipped`, and names that would collide are refused
+- `scp upload` refuses with exit 64 a file that announces size 0 and has content, as in `/proc`, where it used to empty the file on the server, and `sftp upload` now sends it whole
+- `sftp download` of a log in use stops at the size it had at the start, and `--timeout` now also limits the opening of the `sftp` session, which used to stop at 10 seconds
+- An upload that was cut says that the file on the server may have changed, and `sftp rm`, `sftp rmdir`, `sftp mkdir` and `sftp rename` with a lost answer have `retryable: false`
+- A tunnel whose connection died ends with `reason` `session_closed` and exit 74, and `tunnel_closed` gains `forwards_failed`
+- A reverse tunnel on `127.0.0.1` refuses connections from outside the server, even with `GatewayPorts yes`
+- `--tls-ca` trusts your own CA for one host over SSH-over-TLS, and `--timeout` now limits the `tls acme` network commands
+- `russh` 0.67.1 closes four GHSA advisories
+- `exec --json` adds `stdout_base64` and `stderr_base64` when the output has bytes that are not valid UTF-8
+- A server that identifies itself as OpenSSH for Windows is recognized, which changes elevation, `--description`, `scp` paths and the mode of downloaded files
+- None of this was validated on a real Windows or macOS server, see [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md)
+- Read the full list in [CHANGELOG.md](CHANGELOG.md)
 
 
 ## What's New in 0.5.6
@@ -57,6 +92,7 @@
 ## Superpowers for AI Agents
 ### Remote execution
 - Run `exec`, `sudo-exec` and `su-exec` one-shot, with safe `sudo` packing via `sh -c` and shell escape
+- `sudo-exec` and `su-exec` exit 64 on a server that identifies itself as OpenSSH for Windows, before the elevation password is sent
 - Name the target on purpose with `<VPS> <COMMAND>`, a selector (`--all`, `--hosts a,b`, `--tags prod`) or `--use-active`
 - A lone positional exits 64, so a host name is never run as a remote binary
 - Verify the target afterwards with `target_resolved`, `target_source` and `active_fallback` in the single-host envelope
@@ -64,22 +100,24 @@
 - Add extra commands on the same SSH session with `--step`
 - `exec --json` with one step emits exactly one NDJSON success object
 - Apply the dual limits `max_command_chars` and `max_output_chars`
-- Abort on timeout with a best-effort remote abort
-- The remote stdout and stderr of `exec` stay raw by design
+- On timeout, SIGINT or SIGTERM, and on Linux also SIGHUP, end the remote command, elevated or not, first with TERM and then with KILL, and keep the output it had already produced
+- Check the server before repeating a command that started and was cut, because its `retryable` is always `false`, and `remote_process_may_be_running: true` says that the end was not confirmed
+- The remote stdout and stderr of `exec` are not escaped, and bytes that are not valid UTF-8 come back exact only in `stdout_base64` and `stderr_base64` of the JSON
 
 ### Host registry
 - Manage hosts with `vps add`, `vps list`, `vps show`, `vps edit`, `vps remove`, `vps rename`, `vps path`, `vps doctor`, `vps export` and `vps import`
 - Rename natively with `vps rename <NAME> <NEW_NAME>` or `vps edit <NAME> --name <NEW>`, and every credential stays readable
 - The rename emits `vps-renamed` with `previous_name` and `active_rewritten`
-- Switch the authentication method in one call: `vps edit --key` on a password host, `--password-stdin` on a key host, or `--use-agent`
+- Switch the authentication method in one call: `vps edit --key` on a password host, `--password-stdin` on a key host, or `--use-agent` with `--agent-socket <PATH>`
 - Each method clears the other ones, and `updated` lists the new method plus only the fields that had a value
-- Two primary auth flags in one call exit 2, and a passphrase without a key exits 64 with the record untouched
+- Two primary auth flags in one `vps edit` exit 2, and a passphrase without a key exits 64 with the record untouched
 - A different `--key` drops the old passphrase unless the call brings a new one
 - `--agent-socket` alone implies `--use-agent`
-- Remove a field with the eight clear flags `--no-key`, `--no-agent-socket`, `--clear-sudo-password`, `--clear-su-password`, `--no-tls-sni`, `--no-tls-client-cert`, `--no-tls-client-key` and `--clear-tags`
+- Remove a field with the nine clear flags `--no-key`, `--no-agent-socket`, `--clear-sudo-password`, `--clear-su-password`, `--no-tls-sni`, `--no-tls-client-cert`, `--no-tls-client-key`, `--no-tls-ca` and `--clear-tags`
 - Accept host names only in ASCII `[A-Za-z0-9._-]`, starting with a letter or digit, from 1 to 255 bytes
 - The strict rule applies on `vps add`, on the destination of `vps rename` and on `vps import`
 - `vps import` validates every item, lists all invalid names at once, exits 64 and writes nothing, also under `--dry-run`
+- It also exits 64 and writes nothing when it would lose a stored credential or the TLS settings of an existing host, or allow `sudo` again on a host that has it off. A file that brings another login method is accepted, and it replaces the old password or key of that host
 - A legacy name with control or bidi characters still loads, and `vps rename '<legacy name>' <new>` repairs it
 - Two `config.toml` tables that normalize to the same NFC name exit 65 with `config has two hosts named ...`
 - `vps add --disable-sudo` and `vps edit --disable-sudo` persist in the host record, `vps edit --enable-sudo` undoes it, and `--disableSudo` is refused on those two verbs
@@ -118,28 +156,39 @@
 - Secure Copy Protocol (SCP) uploads and downloads regular files only, with no recursive directories
 - SCP flags follow `exec`: `--timeout`, `--password-stdin`, `--key`, `--key-passphrase`, `--key-passphrase-stdin`, `--json` (contract `docs/schemas/scp-transfer.schema.json`)
 - SCP JSON success carries `event: "scp-transfer"`, and a missing remote file exits 66 with `file not found: <path>`
-- An SCP download writes `{path}.ssh-cli.partial` and then renames atomically, and a failed `sync_data` stops the rename
+- An SCP download writes `<random>.ssh-cli.partial` in the destination folder and then renames atomically, and a failed `sync_data` stops the rename
 - Upload streams 32 KiB chunks
 - Remote mtime and mode preservation is best-effort and reported as `mtime_preserved` and `durable`
-- SSH File Transfer Protocol (SFTP) uses the subsystem: `sftp upload`, `sftp download` (optional `--recursive`, symlinks never followed), `sftp ls`, `sftp mkdir`, `sftp rmdir`, `sftp rm`, `sftp stat`, `sftp rename`
+- A download from an OpenSSH for Windows server ignores the received mode, and keeps the mode of the existing local file or the system default
+- SSH File Transfer Protocol (SFTP) uses the subsystem: `sftp upload`, `sftp download` (optional `--recursive`), `sftp ls`, `sftp mkdir`, `sftp rmdir`, `sftp rm`, `sftp stat`, `sftp rename`
+- A tree never follows a symlink and counts it in `skipped`, while the upload of one file over a remote link writes to the file the link points to
+- An `sftp upload` of a new file uses a temporary name and a rename at the end, one over an existing file writes in place, and no transfer nor `vps export -o` asks before replacing a file
+- An upload that was cut over `scp`, or over `sftp` on top of an existing file, says that the file on the server may already have changed
+- Give each upload its own remote name, because two at the same time to the same file can both succeed with the contents mixed, and swap it with `exec <VPS> "mv -f -- <TMP> <FINAL>"`
+- `sftp ls` and the download of a tree stop with exit 64 when one folder passes 100000 entries
 - SFTP JSON events are `sftp-transfer`, `sftp-list`, `sftp-fs-op` and `sftp-batch`
-- SFTP upload preserves payload bytes and never truncates to zero
+- SFTP upload preserves payload bytes, but over an existing file it empties that file first, so a cut can leave it empty or partial
 - `SFTP_PERM_MASK` (0o7777) applies on upload, and `SFTP_PERM_MASK_UNTRUSTED` (0o0777) strips setuid bits that a server sends on download
-- Batch cancel pads the cancelled remainder, so the results length matches the input
+- Batch cancel pads the remainder as cancelled or `not attempted`, `health-check` included, so the results length matches the input
 
 ### Tunnels and health
 - Open a bounded tunnel with the mandatory `--timeout-ms` and an optional `--bind` (default `127.0.0.1`)
 - A non-loopback `--bind` requires `--i-accept-network-exposure`
-- `tunnel --json` emits `tunnel_listening` after the local bind and `tunnel_closed` at the end
+- `tunnel --json` emits `tunnel_listening` after the local bind and `tunnel_closed` at the end, with `forwards_served`, `forwards_failed` and `capacity_waits`
 - A post-bind deadline exits 0, while a pre-bind timeout exits 74
-- A SIGINT exits 130 and a SIGTERM exits 143, and after the bind `tunnel_closed` carries `reason: signal`
+- A connection that died (`session_closed`) and a fatal failure of the listener (`accept_error`) come with `ok: false` and exit 74
+- A SIGHUP exits 129, a SIGINT 130 and a SIGTERM 143, and after the bind `tunnel_closed` carries `reason: signal`
 - Use `--socks5` for a SOCKS5 proxy, `--remote-socket PATH` for a Unix socket on the remote host and `--reverse` for a server-side listener
+- A reverse tunnel asked for on loopback refuses connections that come from outside the server
 - Probe latency with `health-check` and an optional `--timeout`, for one host or the fleet with `--all`
 
 ### Secrets and TLS
 - Encrypt secrets at rest by default with ChaCha20-Poly1305 and an automatic XDG `secrets.key`
 - Choose the key with `--secrets-key-file`, `--use-keyring` or XDG `secrets.key`, and opt out only for tests with `--allow-plaintext-secrets`
-- Manage the master key with `secrets status`, `secrets init` and `secrets reencrypt`, with events `secrets-init` and `secrets-reencrypt`
+- With `--use-keyring` and a keyring that does not answer, a call that writes a key or an encrypted registry exits 69, while a read still uses `secrets.key` when that file opens the registry
+- Manage the primary key with `secrets status`, `secrets init` and `secrets reencrypt`, with events `secrets-init` and `secrets-reencrypt`
+- An interrupted `secrets init --force` can leave the new key in `secrets.key.next`, and the next commands find it there by themselves
+- Never delete `secrets.key.next`, because it can be the only key that opens the registry, and run `secrets init --force` again to finish the change
 - The first secret write folds `secrets_key_auto_created: true` into the same `vps-added` JSON
 - Pass secrets through stdin flags to keep them out of argv
 - Keep TOFU `known_hosts` and atomic config writes under flock
@@ -147,10 +196,10 @@
 
 ### Export and import
 - `vps export` body follows the resolved output format: JSON whenever stdout is not a TTY, even when `-o` names a `.toml` file
-- A TOML body requires `--output-format text`
+- A TOML body requires `--output-format text` without `--json`, because `--json` always wins
 - Export is redacted by default: a password comes out as an empty string `""` and absent secrets as `null`, never as ciphertext
 - The fixed three-asterisk mask `FIXED_MASK` exists only in `vps list` and `vps show`
-- `--include-secrets` into a pipe or non-TTY needs `-o` or `--i-understand-secrets-on-stdout`
+- `--include-secrets` into a pipe or non-TTY needs `-o` or `--i-understand-secrets-on-stdout`. A JSON body carries the passwords in clear text, while a TOML one from `--output-format text` keeps them encrypted when the registry is
 - A key-only host shows an empty password as JSON `null` in `vps list` and `vps show`
 - `vps import` accepts TOML (EN keys plus PT aliases) or a JSON `vps-export` envelope, and redacted skeletons need `--allow-incomplete`
 - A host exported with a legacy name outside the strict charset restores only after `vps rename`
@@ -158,7 +207,7 @@
 ### Discovery
 - Print every contract with `ssh-cli schema` (25 embedded JSON Schemas) and the full command tree with `ssh-cli commands`
 - Complete the shell with `ssh-cli completions` for bash, zsh, fish, powershell and elvish
-- Pick the UI language between `en-US` and `pt-BR` automatically
+- Pick the UI language between `en` and `pt-BR` automatically
 
 
 ## Quick Start
@@ -170,7 +219,7 @@ printf %s 'demo-password-not-real' | ssh-cli vps add --name prod --host prod.exa
 ssh-cli exec prod "hostname" --json
 ```
 
-### Example output of the second command (paths vary)
+### Example output of the second command with `--json` or outside a terminal (paths vary)
 
 ```json
 {"ok":true,"event":"vps-added","key_file":"~/.config/ssh-cli/secrets.key","key_source":"xdg_file","name":"prod","secrets_key_auto_created":true}
@@ -196,7 +245,7 @@ ssh-cli exec prod "hostname" --json
 ### Languages
 - The UI speaks `en` and `pt-BR`
 - Resolution order is `--lang`, then the XDG `lang` file written by `ssh-cli locale set <code>`, then the system locale, then `en`
-- Error bodies stay in English by design, so an agent receives stable text
+- Error bodies in JSON stay in English by design, so an agent receives stable text
 
 
 ## Features
@@ -216,11 +265,13 @@ ssh-cli exec prod "hostname" --json
 - Default transport is SSH-2 on plain TCP (`russh` + aws-lc-rs)
 - Host keys use TOFU under XDG (`known_hosts`)
 - Optional SSH-over-TLS (`vps add --tls`) runs a rustls handshake and then SSH on the TLS stream
+- SSH-over-TLS trusts the public CAs built into the binary, and `--tls-ca <PATH>` replaces them for that host with the ones of your PEM file
 - The binary installs the `aws_lc_rs` `CryptoProvider` once in `main`
 - mTLS and ACME material lives under XDG `tls/`, with no product env for certificate storage
 - No OpenSSL, no `native-tls` and no dual `ring` provider
 - SSH channel compression is forced to `none`
 - ACME validation errors, `invalidContact` and 4xx problem types exit 64 and are not retryable, while rate limits stay transient with exit 74
+- `tls acme account create`, `tls acme issue` and `tls acme complete` stop at the first signal and after 120 seconds, or at the global `--timeout`, and a refused DNS check shows the reason and the TXT record expected
 - Details in [SECURITY.md](SECURITY.md#transport--crypto-policy-g-tls)
 
 
@@ -230,7 +281,7 @@ ssh-cli exec prod "hostname" --json
 - `x86_64-apple-darwin` and `aarch64-apple-darwin`
 - `x86_64-pc-windows-msvc`
 - `aarch64-unknown-linux-musl`
-- Windows and macOS pass a type-check only, and the `0700` mode and `getuid` were not executed there
+- Windows and macOS are NOT VALIDATED: their code has only an optional type-check gate, and the CLI, with its `0700` mode and `getuid` checks, never ran there
 - Windows has no chmod, so the config directory depends on the profile ACL
 - See [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md) for runtime notes
 
@@ -240,6 +291,7 @@ ssh-cli exec prod "hostname" --json
 - Prefer `--password-stdin` or `--key` over secrets in argv
 - Add a password host with `vps add --password-stdin` (or `--password`)
 - Add a key host with `vps add --key ~/.ssh/id_ed25519`
+- Add an agent host with `vps add --use-agent --agent-socket "$SSH_AUTH_SOCK"`, because on Linux and macOS the CLI does not read that variable by itself, and a host stored without the socket is accepted and fails only on connection
 - Name hosts with ASCII letters, digits, `.`, `_` and `-`, starting with a letter or digit
 - Mark the active host with `connect <name>`, which only writes a marker and opens no session
 
@@ -257,6 +309,13 @@ ssh-cli exec prod "hostname" --json
 - Elevate with `sudo-exec` or `su-exec` when configured
 - Disable elevation for one call with `--disable-sudo`, or re-enable it on a host with `vps edit --enable-sudo`
 
+### Transfer and tunnel
+- Send one file with `scp upload prod ./app.tar.gz /tmp/app.tar.gz`, where the local path comes first
+- Fetch one file with `scp download prod /var/log/app.log ./app.log`, where the remote path comes first and the local one is a file name, never a folder
+- Copy a whole folder with `sftp upload prod ./dist /srv/app --recursive`, because `scp` moves regular files only
+- Send several files with one `--src <PATH>` for each and `--dest <DIR>`, to one host or to a fleet with `--all` or `--hosts a,b`
+- Open a port for one minute with `tunnel prod 8080 127.0.0.1 80 --timeout-ms 60000`
+
 ### Inspect
 - Diagnose paths and the local state with `doctor --json` (or `vps doctor --json`)
 - Read `local.config_dir_exposed`, `local.config_dir_permissions`, `local.invalid_host_names` and `local.active_vps` from that object
@@ -269,6 +328,7 @@ ssh-cli exec prod "hostname" --json
 ### Shared flag sets
 - Auth set: `--password`, `--password-stdin`, `--key`, `--key-passphrase`, `--key-passphrase-stdin`, `--use-agent`, `--agent-socket`
 - Fleet selectors: `--all`, `--hosts <LIST>`, plus `--tags <LIST>` and `--use-active` where the table shows them
+- A password option on the command line, such as `--sudo-password-stdin`, `--su-password-stdin` or `--password-stdin`, goes to every host of the call, even one with no stored password
 - Every row lists the leaf with its local flags, and the global flags are in the next sections
 
 ### Command groups
@@ -289,10 +349,10 @@ ssh-cli exec prod "hostname" --json
 
 | Command | Purpose | Local flags |
 |---|---|---|
-| `ssh-cli vps add` | Register a host | `--name`, `--host`, `--port`, `--user`, auth set, `--timeout`, `--max-command-chars`, `--max-output-chars`, `--max-chars` (legacy alias of `--max-command-chars`), `--sudo-password`, `--sudo-password-stdin`, `--su-password`, `--su-password-stdin`, `--disable-sudo`, `--tag`, `--tls`, `--tls-sni`, `--tls-client-cert`, `--tls-client-key`, `--check` |
+| `ssh-cli vps add` | Register a host | `--name`, `--host`, `--port`, `--user`, auth set, `--timeout`, `--max-command-chars`, `--max-output-chars`, `--max-chars` (legacy alias of `--max-command-chars`), `--sudo-password`, `--sudo-password-stdin`, `--su-password`, `--su-password-stdin`, `--disable-sudo`, `--tag`, `--tls`, `--tls-sni`, `--tls-client-cert`, `--tls-client-key`, `--tls-ca`, `--check` |
 | `ssh-cli vps list` | List hosts with secrets masked | `--tag` |
 | `ssh-cli vps show` | Show one host masked | `<NAME>` |
-| `ssh-cli vps edit` | Patch fields, switch the auth method and rename | `<NAME>`, `--name`, `--host`, `--port`, `--user`, auth set, `--timeout`, `--max-command-chars`, `--max-output-chars`, `--max-chars`, `--sudo-password`, `--sudo-password-stdin`, `--su-password`, `--su-password-stdin`, `--disable-sudo`, `--enable-sudo`, `--tls`, `--no-tls`, `--tls-sni`, `--tls-client-cert`, `--tls-client-key`, `--tag`, `--clear-tags`, `--no-key`, `--no-agent-socket`, `--clear-sudo-password`, `--clear-su-password`, `--no-tls-sni`, `--no-tls-client-cert`, `--no-tls-client-key` |
+| `ssh-cli vps edit` | Patch fields, switch the auth method and rename | `<NAME>`, `--name`, `--host`, `--port`, `--user`, auth set, `--timeout`, `--max-command-chars`, `--max-output-chars`, `--max-chars`, `--sudo-password`, `--sudo-password-stdin`, `--su-password`, `--su-password-stdin`, `--disable-sudo`, `--enable-sudo`, `--tls`, `--no-tls`, `--tls-sni`, `--tls-client-cert`, `--tls-client-key`, `--tls-ca`, `--tag`, `--clear-tags`, `--no-key`, `--no-agent-socket`, `--clear-sudo-password`, `--clear-su-password`, `--no-tls-sni`, `--no-tls-client-cert`, `--no-tls-client-key`, `--no-tls-ca` |
 | `ssh-cli vps remove` | Delete a host | `<NAME>` |
 | `ssh-cli vps rename` | Rename a host and keep every credential | `<NAME> <NEW_NAME>` |
 | `ssh-cli vps path` | Print the `config.toml` path | none |
@@ -306,19 +366,19 @@ ssh-cli exec prod "hostname" --json
 |---|---|---|
 | `ssh-cli connect` | Write the sibling `active` marker, which opens no session | `<NAME>` |
 | `ssh-cli exec` | One-shot remote command, `exec-batch` JSON with a selector | `<VPS> <COMMAND>`, `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, auth set, `--timeout`, `--description` |
-| `ssh-cli sudo-exec` | One-shot `sudo` with safe `sh -c` packing | `<VPS> <COMMAND>`, `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, auth set, `--sudo-password`, `--sudo-password-stdin`, `--timeout`, `--description` |
-| `ssh-cli su-exec` | One-shot `su -` elevation | `<VPS> <COMMAND>`, `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, auth set, `--su-password`, `--su-password-stdin`, `--timeout`, `--description` |
-| `ssh-cli health-check` | Connectivity probe, `health-check-batch` JSON for a fleet | `<VPS_NAME>`, `--all`, `--hosts`, `--use-active`, auth set, `--timeout` |
+| `ssh-cli sudo-exec` | One-shot `sudo` with safe `sh -c` packing, refused on an OpenSSH for Windows server | `<VPS> <COMMAND>`, `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, auth set, `--sudo-password`, `--sudo-password-stdin`, `--timeout`, `--description` |
+| `ssh-cli su-exec` | One-shot `su -` elevation, refused on an OpenSSH for Windows server | `<VPS> <COMMAND>`, `--all`, `--hosts`, `--tags`, `--use-active`, `--step`, auth set, `--su-password`, `--su-password-stdin`, `--timeout`, `--description` |
+| `ssh-cli health-check` | Connectivity probe, `health-check-batch` JSON for a fleet | `[VPS_NAME]`, `--all`, `--hosts`, `--use-active`, auth set, `--timeout` |
 | `ssh-cli tunnel` | Bounded port forward with a mandatory deadline | `<VPS_NAME> <LOCAL_PORT> [REMOTE_HOST] [REMOTE_PORT]`, `--timeout-ms`, `--bind`, `--i-accept-network-exposure`, `--socks5`, `--remote-socket`, `--reverse`, auth set |
 
 ### Transfers
 
 | Command | Purpose | Local flags |
 |---|---|---|
-| `ssh-cli scp upload` | Upload a regular file, `scp-transfer` JSON | `--src`, `--dest`, `<VPS>`, `--all`, `--hosts`, auth set, `--timeout` |
-| `ssh-cli scp download` | Download a regular file, `scp-transfer` JSON | `--src`, `--dest`, `<VPS>`, `--all`, `--hosts`, auth set, `--timeout` |
-| `ssh-cli sftp upload` | Upload a file or tree over SFTP | `--src`, `--dest`, `<VPS>`, `--all`, `--hosts`, `--recursive`, auth set, `--timeout` |
-| `ssh-cli sftp download` | Download a file or tree over SFTP | `--src`, `--dest`, `<VPS>`, `--all`, `--hosts`, `--recursive`, auth set, `--timeout` |
+| `ssh-cli scp upload` | Upload a regular file, `scp-transfer` JSON | `[VPS] [LOCAL] [REMOTE]...`, `--src`, `--dest`, `--all`, `--hosts`, auth set, `--timeout` |
+| `ssh-cli scp download` | Download a regular file, `scp-transfer` JSON | `[VPS] [REMOTE] [LOCAL]...`, `--src`, `--dest`, `--all`, `--hosts`, auth set, `--timeout` |
+| `ssh-cli sftp upload` | Upload a file or tree over SFTP | `[VPS] [LOCAL] [REMOTE]...`, `--src`, `--dest`, `--all`, `--hosts`, `--recursive` (`-r`), auth set, `--timeout` |
+| `ssh-cli sftp download` | Download a file or tree over SFTP | `[VPS] [REMOTE] [LOCAL]...`, `--src`, `--dest`, `--all`, `--hosts`, `--recursive` (`-r`), auth set, `--timeout` |
 | `ssh-cli sftp ls` | List a remote directory, `sftp-list` JSON | `<VPS_NAME> <REMOTE>`, auth set, `--timeout` |
 | `ssh-cli sftp mkdir` | Create a remote directory | `<VPS_NAME> <REMOTE>`, auth set, `--timeout` |
 | `ssh-cli sftp rmdir` | Remove an empty remote directory, previews under `--dry-run` | `<VPS_NAME> <REMOTE>`, auth set, `--timeout` |
@@ -341,7 +401,7 @@ ssh-cli exec prod "hostname" --json
 | `ssh-cli tls mtls remove` | Remove an identity directory | `<NAME>` |
 | `ssh-cli tls acme account create` | Create an ACME account under XDG `tls/acme/account.json` | `--staging`, `--contact`, `--force` |
 | `ssh-cli tls acme account show` | Show whether an account exists and its path | none |
-| `ssh-cli tls acme issue` | Start a DNS-01 order and print the TXT challenge | `--domain`, `--staging`, `--print-challenge` |
+| `ssh-cli tls acme issue` | Start a DNS-01 order and print the TXT challenge, where `--print-challenge` is mandatory | `--domain`, `--staging`, `--print-challenge` |
 | `ssh-cli tls acme complete` | Complete the order after the DNS TXT is published | `--domain` |
 | `ssh-cli tls acme status` | Show certificate or pending status | `--domain` |
 | `ssh-cli tls acme list` | List ACME domain directories | none |
@@ -352,7 +412,7 @@ ssh-cli exec prod "hostname" --json
 |---|---|---|
 | `ssh-cli completions` | Generate shell completions | `<SHELL>` |
 | `ssh-cli commands` | Emit the full command tree as JSON | none |
-| `ssh-cli schema` | Emit the schema catalog or one schema body | `<NAME>` |
+| `ssh-cli schema` | Emit the schema catalog or one schema body | `[NAME]` |
 | `ssh-cli doctor` | Root alias of `vps doctor` | `--probe-ssh`, `--hosts` |
 | `ssh-cli locale show` | Show the resolved language and the winning layer | none |
 | `ssh-cli locale set` | Persist the language in the `lang` file (`0600`) | `<LOCALE>` |
@@ -386,10 +446,10 @@ ssh-cli exec prod "hostname" --json
 | `--allow-plaintext-secrets` | Allow plaintext secrets at rest, for tests only |
 | `--secrets-key-file <PATH>` | Use a 64-hex primary-key file for this call |
 | `--use-keyring` | Prefer the OS keyring for the primary key |
-| `--timeout <MS>` | Default timeout for SSH operations, and a local `--timeout` wins |
+| `--timeout <MS>` | Default timeout for SSH operations and for the `tls acme` network commands (120000 there when absent), and a local `--timeout` wins |
 | `--max-concurrency <N>` | Cap multi-host sessions and tunnel forwards, from 1 to 64 |
 | `--fail-fast` | Stop admitting new multi-host units after the first failure |
-| `--scp-file-concurrency <N>` | Concurrent SCP transfers on one session, default 1 |
+| `--scp-file-concurrency <N>` | Concurrent SCP transfers on one session, default 1, never above the `MaxSessions` of the server |
 
 ### Tunnel modes
 - `ssh-cli tunnel <vps> <port> <host> <rport> --timeout-ms N` forwards a local port, and concurrent accepts are gated by `--max-concurrency`
@@ -397,6 +457,7 @@ ssh-cli exec prod "hostname" --json
 - `ssh-cli tunnel <vps> <port> --remote-socket PATH --timeout-ms N` forwards to a Unix socket, and `PATH` must be absolute
 - `ssh-cli tunnel <vps> <port> <bind> <rport> --reverse --timeout-ms N` makes the server listen on `<bind>:<rport>` and deliver back to the local `<port>`
 - With `--reverse`, `<rport> 0` lets the server allocate the port and report it in `local_port`
+- With `--reverse` on `127.0.0.1` the CLI refuses connections from outside the server, so ask for a routable `<bind>` with `--i-accept-network-exposure` when you want them
 
 
 ## Environment Variables
@@ -404,7 +465,7 @@ ssh-cli exec prod "hostname" --json
 
 | Variable | Behavior | Example |
 |---|---|---|
-| `SSH_CLI_SECRETS_KEY`, `SSH_CLI_SECRETS_KEY_FILE` | Fail-closed: a command that resolves the primary key exits 64 when either is present | `SSH_CLI_SECRETS_KEY=x ssh-cli secrets status` |
+| `SSH_CLI_SECRETS_KEY`, `SSH_CLI_SECRETS_KEY_FILE` | Never used as a key: a command that loads the primary key exits 64 while either is set, unless `--secrets-key-file` gives the key | `SSH_CLI_SECRETS_KEY=x ssh-cli secrets status` |
 | `SSH_CLI_HOME`, `SSH_CLI_LANG`, `SSH_CLI_FORCE_TEXT`, `SSH_CLI_USE_KEYRING` | Never read as config stores | `ssh-cli --config-dir ./c vps list` |
 | `RUST_LOG` | Ignored by the product | `ssh-cli -vv exec h id --json` |
 | `HOME` | OS home for XDG path resolution | `ssh-cli --config-dir ./c vps path` |
@@ -430,6 +491,7 @@ ssh-cli exec prod "hostname" --json
 
 ## Integration Patterns
 ### Wire agents with one-shot subprocesses only
+- `exec` does not forward stdin, so a command that reads its input waits until the deadline: give it `</dev/null` and send the data as a file with `scp` or `sftp`
 - Parse one document per call: `ssh-cli exec prod "uptime" --json | jaq -r .stdout`
 - Fan out over a label: `ssh-cli exec --tags prod "id" --json | jaq -c '.results'`
 - Shape the payload before it exists: `ssh-cli --select name,host vps list --json`
@@ -447,22 +509,25 @@ ssh-cli exec prod "hostname" --json
 |---|---|
 | `0` | Success |
 | `1` | General runtime error, remote command failure (the `exec` JSON stays on stdout with `exit_code`, and stderr carries `command_failed` with `remote_exit_code`) or partial multi-host failure |
-| `2` | Usage error from the parser, such as two primary auth flags in one call |
-| `64` | Usage or invalid arguments, including invalid host names and the `SSH_CLI_SECRETS_KEY` and `SSH_CLI_SECRETS_KEY_FILE` variables |
-| `65` | Data error in JSON, TOML, schema or config |
+| `2` | Usage error from the parser, such as two primary auth flags in one `vps edit` |
+| `64` | Usage or invalid arguments, including invalid host names and the `SSH_CLI_SECRETS_KEY` and `SSH_CLI_SECRETS_KEY_FILE` variables when `--secrets-key-file` does not give the key |
+| `65` | Data error in JSON, TOML, schema or config, or a stored secret that fails to decrypt or whose key no longer exists |
 | `66` | VPS or input file not found |
-| `69` | Required service unavailable, such as a locked OS keyring or an expired config lock wait |
+| `69` | Required service unavailable, such as an OS keyring that is locked or does not answer, or an expired config lock wait |
 | `70` | Internal software failure with nothing the caller can fix |
-| `73` | Cannot create the config or output |
-| `74` | IO error or SSH connection or timeout |
-| `77` | Authentication rejected, host key changed, sudo policy or secret decryption failure |
+| `73` | No home folder was found for the config, so pass `--config-dir` |
+| `74` | IO error, SSH connection, timeout or refusal by the server, and only `retryable` says whether to repeat |
+| `77` | Authentication rejected, host key changed or sudo policy |
+| `129` | SIGHUP, the terminal closed |
 | `130` | SIGINT |
-| `141` | Broken pipe on stdout or stderr |
+| `141` | Broken pipe on stdout |
 | `143` | SIGTERM |
 
 - Prefer `--json`, which is automatic when stdout is not a TTY (`--output-format` overrides)
-- Retry on `74` and `69`, which the JSON error envelope marks with `retryable: true`
-- Never retry on auth (`77`), usage (`64`, `2`), data (`65`) or not found (`66`)
+- Retry on `74` and `69` only while the JSON error envelope says `retryable: true`, never because of the code alone
+- `remote_refused` and `exit_status_missing` exit 74 and are never repeatable, and in a fleet read `retryable` of each host
+- A `74` after the command started comes with `retryable: false`, with or without `remote_process_may_be_running: true`, so check its effect on the server first
+- Never retry on auth (`77`), usage (`64`, `2`), data (`65`) or not found (`66`), and after `129`, `130` or `143` check the server first, because often no error envelope comes and part of the work may be done
 - Default tracing is `error`, so exit handling and JSON stdout stay free of INFO noise
 - `ssh-cli --help` already ends with an `Examples:` block and an `Exit status:` table, and all 48 leaves show `Examples:` in their own `--help`
 
@@ -470,7 +535,7 @@ ssh-cli exec prod "hostname" --json
 ## Performance
 ### Cold start and memory
 - The cold start goal is under 100 ms on modern Linux hosts
-- Measured on one Linux host, `ssh-cli vps list --json` on an empty registry ran in under 0.01 s with about 8 MB of peak memory
+- Measured on one Linux host, `ssh-cli vps list --json` on an empty registry ran in under 0.01 s with about 9 MB of peak memory
 - Reproduce it with `/usr/bin/time -f '%e s %M KB' ssh-cli vps list --json`
 - Die after each command so RAM returns to the OS immediately
 - Avoid long-lived tunnels, since `--timeout-ms` is mandatory
@@ -482,12 +547,13 @@ ssh-cli exec prod "hostname" --json
 - Output buffers respect `max_output_chars` per stream
 - The `known_hosts` file grows slowly with unique host and port pairs
 - Fan-out is capped by `--max-concurrency`, and SCP uses one channel unless `--scp-file-concurrency` is raised
+- A channel above the `MaxSessions` of the server is asked again for about 1.5 seconds and then fails with `channel_failed`
 - No embedding model and no Node heap are required
 
 
 ## Troubleshooting FAQ
 ### Install fails or the build drifts
-- Rerun with `--locked` or use release 0.5.6 or newer, which pins russh 0.65.1 (see `scripts/verify_install_resolve.py`)
+- Rerun with `--locked` or use release 0.5.7, which pins russh 0.67.1 (see `scripts/verify_install_resolve.py`)
 - Require Rust 1.89 or newer
 - Upgrade from 0.3.9 to get the SCP wire fix, which exists since 0.4.0
 - Upgrade from 0.4.0 to get the honest export of empty secrets and the post-bind tunnel exit, both since 0.4.1
@@ -495,21 +561,29 @@ ssh-cli exec prod "hostname" --json
 
 ### Authentication fails (exit 77)
 - On a key-only host, set `--key` on `vps add` or pass `--key` or `--password-stdin` to `exec`
+- A method on the command line replaces the stored ones, so remove a wrong `--key` or `--use-agent` to use the saved password
+- A `known_hosts` line with no fingerprint also exits 77 for that host
 - With a passphrase key, use `--key-passphrase-stdin`
+- With the SSH agent on Linux or macOS, pass `--agent-socket "$SSH_AUTH_SOCK"`, because a connection through the agent with no socket given or stored exits 64
+- An RSA key below 2048 bits is refused with exit 64, and one of 2048 bits or more is signed with SHA-512 or SHA-256, never with SHA-1
 - When the host key changed, confirm it is legitimate and rerun with `--replace-host-key`
 - When `sudo-exec` is disabled, remove `--disable-sudo` and run `vps edit <name> --enable-sudo`
 
 ### Usage errors (exit 64 or 2)
-- A name is refused: use only ASCII letters, digits, `.`, `_` and `-`, starting with a letter or digit
+- A name is refused: use only ASCII letters, digits, `.`, `_` and `-`, starting with a letter or digit, with no `..`, no final dot and no Windows reserved name such as `CON`
 - A lone positional on `exec` is refused: add the host, a selector or `--use-active`
 - Two auth flags in one `vps edit` exit 2: pass one method per call
 - A command is rejected as too long: raise `max_command_chars` or shorten the command
+- `su-exec` has no password to send: store it with `vps edit <name> --su-password-stdin`, or pass `--su-password-stdin` in the call
 - `--dry-run` on an unsupported command exits 64: use it only on the eight previewed operations
 
 ### Config and secrets
-- Encrypted secrets without a key: run `ssh-cli secrets init` or restore `secrets.key` or pass `--secrets-key-file`
+- Encrypted secrets without a key: restore `secrets.key`, or pass `--secrets-key-file` or `--use-keyring`, because a new key does not open old secrets
+- That call exits 65 when the keyring has no key and 69 when it does not answer, and on a machine with no keyring it is also 69 with `retryable: true`, although only the key solves it
+- A save exits 74 when `config.toml` is a link to a file that cannot be written or that belongs to another user
+- `secrets init --force` exits 64 over a link when `secrets.key` is one, or when the folder of the real `config.toml` has another `secrets.key`: put the key file in the place of its link, or remove that other key, and then rotate
 - The call exits 69 on the config lock: repeat it or raise `--lock-wait-ms`
-- `vps doctor` shows `config_dir_exposed: true`: tighten the directory yourself with `chmod 700`, because the CLI never changes a directory it does not own by default
+- `vps doctor` shows `config_dir_exposed: true`: tighten the directory yourself with `chmod 700`, because the CLI never changes a directory other than its default one
 - A legacy host name shows in `invalid_host_names`: repair it with `vps rename '<legacy name>' <new>`
 - A config exits 65 with two hosts of the same name: rename one table in `config.toml`
 - A TOML import exits 65: fix the parse error, and pass `--allow-incomplete` for a redacted skeleton
@@ -518,9 +592,13 @@ ssh-cli exec prod "hostname" --json
 ### Transfers, tunnels and logs
 - SCP moves regular files only, so use `sftp upload --recursive` for trees
 - A missing SCP remote exits 66 with `file not found: <path>`
-- A failed SCP download leaves the destination absent or the previous file intact, and the partial file is `.ssh-cli.partial`
-- A tunnel that exits 74 after `tunnel_listening` ran on 0.4.0, and the post-bind deadline exits 0 since 0.4.1
-- Stderr noise in JSON pipelines does not exist by default, because the level is `error`
+- A failed SCP download leaves the destination absent or the previous file intact, and the name of the partial file ends in `.ssh-cli.partial`
+- An `scp` upload cut by the deadline or a signal, or an `sftp` one over an existing file or in a folder that refuses the rename, can leave half of the file under the final name, so repeat the copy or check the file before using it, because the error warns that it may have changed but cannot tell how much arrived
+- `kill -9`, a dead network, a second signal or, outside Linux, a closed terminal can leave a temporary file: when no transfer is running, remove `*.ssh-cli.partial` on this machine and, after an `sftp upload`, in the folder of the server
+- `kill -9` during a save can leave `config.toml.tmp`, which the next save replaces, or a `.tmpXXXXXX` file that can hold a key or passwords: remove that one when no `ssh-cli` is running, and see [SECURITY.md](SECURITY.md)
+- Two sources with the same final name, an invalid name in a tree and a destination that is a FIFO, a device or a link to a folder exit 64
+- A tunnel that exits 74 after `tunnel_listening` lost its connection (`session_closed`) or its listener (`accept_error`), while the post-bind deadline exits 0 since 0.4.1
+- Log lines at `error` level can come before the envelope on stderr, and the envelope is the last line that parses as a JSON object
 - Pass `-v`, `-vv` or `-vvv` to diagnose without leaking passwords, and `RUST_LOG=debug` has no effect
 - On macOS, Gatekeeper blocks the binary: run `xattr -d com.apple.quarantine /path/to/ssh-cli`
 
@@ -531,7 +609,7 @@ ssh-cli exec prod "hostname" --json
 - Copy recipes from [docs/COOKBOOK.md](docs/COOKBOOK.md)
 - Integrate agents via [docs/AGENTS.md](docs/AGENTS.md) and [INTEGRATIONS.md](INTEGRATIONS.md)
 - Check platforms in [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md)
-- Migrate from 0.3.3 or newer in [docs/MIGRATION.md](docs/MIGRATION.md) (target line 0.5.6)
+- Migrate from 0.3.3 or newer in [docs/MIGRATION.md](docs/MIGRATION.md) (target line 0.5.7)
 - Run tests via [docs/TESTING.md](docs/TESTING.md)
 - Consume the JSON contracts under [docs/schemas/README.md](docs/schemas/README.md)
 - Teach LLMs with [skills/ssh-cli-en/SKILL.md](skills/ssh-cli-en/SKILL.md)
@@ -548,7 +626,40 @@ ssh-cli exec prod "hostname" --json
 - Prefer stdin secret flags and key files over argv passwords
 
 ### Declared limits
-- The remote stdout and stderr of `exec` stay raw by design
+- `--timeout` is not the limit of the whole call: the connection, each command, each `--step` and each file get a full one, and ending a cut command can take about 6 seconds more
+- A connection with no answer from the server for about 60 seconds is closed with any `--timeout`, while a command that only prints nothing is not affected
+- SIGHUP ends the remote command only on Linux, and on macOS and the BSDs a closed terminal ends the CLI at once and leaves that command running
+- The text that arrives after the deadline, while the CLI ends the command, is discarded
+- The remote stdout and stderr of `exec` are not escaped, and invalid UTF-8 becomes replacement characters in the text fields
+- The remote abort does not reach a forced command that ignores the requested one, nor, in a plain `exec`, a process that you moved to another session with `setsid`, and both come with the warning, unless that process had already lost its parent, as with `setsid -f`
+- With `ForceCommand` on the server, the listing of the abort runs the forced command again
+- `sudo-exec` and `su-exec` send the password only after a marker that the server prints before `sudo` or `su`, so a forced command that ignores the requested one does not receive it, and the call ends in an error, `remote_refused` when that command ends or `ssh_timeout` when it waits for input
+- A forced command that records its input and passes the requested command on without a terminal still receives the password
+- With a forced command, exit 0 of `exec`, or of `sudo-exec` with no password, does not prove that the requested command ran, because the code is the one of the forced command
+- A forced command that accepts only a text that starts with `sudo` or `su` refuses `sudo-exec` and `su-exec` with a password, because an `echo` comes first
+- A forced command that runs the requested one inside a terminal, as `script` and other session recorders do, does not work with `sudo-exec` and `su-exec` with a password: the password is not sent and the call exits 74, and when `sudo` asks for none the command has already run
+- A process that moved to a session of its own and lost its parent before a listing of the abort saw it can also escape, without the warning, and so does one that lost its parent and has a group of its own where the `ps` of the server does not show the session, as on macOS, and `hidepid` can hide more of them
+- In `exec host 'sudo x'` with a passwordless `sudo`, an `x` that ignores TERM can survive the abort, with the warning, so prefer `sudo-exec`
+- On a server that is not OpenSSH, such as Dropbear, or that has no `ps`, only the SSH signals are sent, so a timeout after the command started is never repeatable, and it carries `remote_process_may_be_running: true` unless the command ended by itself before the first signal
+- `sudo-exec` puts `exec </dev/null; ` before the command when it sends a password, so a `sudoers` rule with the exact text of the command must include that prefix, and also the comment line when you pass `--description`
+- `sudo-exec` and `su-exec` empty the input before the command starts, but in `su-exec` a login file of root that reads its input, such as a `.bashrc`, runs before that and can still read the password
+- When `sudo` asks for no password, `log_input` in `sudoers` can record the one that the CLI sent, so remove the stored one with `vps edit <NAME> --clear-sudo-password`
+- A wrong password in `sudo-exec` can count as two failures on the account, because `sudo` asks again and finds the end of the input, and as more in the rare cases listed in [SECURITY.md](SECURITY.md)
+- Even the right password counts one failure in `sudo-exec` when the marker of the server arrives only after the deadline or a stop signal, so raise `--timeout` before you repeat it
+- `--description` goes in a comment line before the command, so the line number in shell errors goes up by 1
+- An `scp upload` to a FIFO that nobody reads on the server waits until the deadline and ends with `ssh_timeout`, while the download of a FIFO from OpenSSH fails right away
+- After that upload the `scp` of the server can stay waiting there, and the error does not say so, so check the server before you repeat it
+- The exit 127 guard of `--step` does not protect on a Windows server, where the code is 1
+- `scp` recognizes a missing remote file only from an English message
+- `scp download` of a file in `/proc` arrives empty, because it announces size 0, and `scp upload` of one exits 64 and leaves the file on the server as it was, so use `sftp`, which carries the content both ways
+- A file in `/sys` has less content than it announces, so `scp` and `sftp` fail with exit 74 in both directions, and `exec` with `cat` reads a remote one, while `sftp download` says `retryable: true` there although a repetition fails the same way, and the two uploads say `false`
+- A log that is empty when the copy starts arrives empty with exit 0, and `sftp download` cuts with no warning a file that grows on a server that announces less than it delivers
+- An `scp` upload over an existing file keeps its old permission until the end of the copy, so whoever could read the old content can read the new one meanwhile, and `sftp` does not have this limit
+- An upload over an existing file ends with the permission of the local file, over `scp` and `sftp`, so a 644 file sent over a 600 one leaves it 644
+- A download over a local link to a file replaces the link with the file
+- Ctrl+C after the request of `sftp rm`, `sftp rmdir`, `sftp mkdir` or `sftp rename` exits 130 without saying that the change may have happened
+- `sftp upload --recursive` fails on a server that forbids `lstat`, because that question is what keeps the tree from following a link
+- Read every limit of the accessed server in [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md), and the ones of passwords and leftover files in [SECURITY.md](SECURITY.md)
 - A legacy record with a control character in a tag, host or user still exits 65, and only the host NAME is tolerant
 - The JSON keeps every character of the escaped set raw, such as U+202E and the zero-width space, because it is for machines
 - A legacy host name raises no warning at load, and `vps doctor` lists it

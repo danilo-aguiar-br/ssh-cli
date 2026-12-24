@@ -28,29 +28,26 @@ pub struct SftpOptions {
     pub recursive: bool,
 }
 
-/// Applies CLI overrides onto a VPS record (incl. agent — G-SFTP-18).
-pub(crate) fn apply_sftp_options(record: &mut crate::vps::model::VpsRecord, opts: &SftpOptions) {
-    if let Some(ref pwd) = opts.password {
-        record.password = pwd.clone();
-    }
-    if let Some(ref k) = opts.key {
-        if let Ok(kp) = crate::domain::KeyPath::try_new(k.as_str()) {
-            record.key_path = Some(kp);
-        }
-    }
-    if let Some(ref kp) = opts.key_passphrase {
-        record.key_passphrase = Some(kp.clone());
-    }
-    if let Some(t) = opts.timeout {
-        record.timeout_ms = t;
-    }
-    if opts.use_agent {
-        record.use_agent = true;
-    }
-    if let Some(ref sock) = opts.agent_socket {
-        record.agent_socket = Some(sock.clone());
-        record.use_agent = true;
-    }
+/// Connects to a registered host with the CLI overrides applied (incl. agent — G-SFTP-18).
+pub(crate) async fn connect_record(
+    mut record: crate::vps::model::VpsRecord,
+    opts: &SftpOptions,
+    config: &Path,
+) -> SshCliResult<SshClient> {
+    vps::apply_overrides(
+        &mut record,
+        vps::AuthOverrides {
+            password: opts.password.clone(),
+            timeout: opts.timeout,
+            key_path: opts.key.clone(),
+            key_passphrase: opts.key_passphrase.clone(),
+            use_agent: opts.use_agent,
+            agent_socket: opts.agent_socket.clone(),
+            ..Default::default()
+        },
+    );
+    let cfg = vps::build_connection_config(&record, Some(config), opts.replace_host_key);
+    SshClient::connect(cfg).await
 }
 
 pub(crate) async fn connect_client(
@@ -58,19 +55,12 @@ pub(crate) async fn connect_client(
     config_override: Option<&std::path::Path>,
     opts: &SftpOptions,
 ) -> anyhow::Result<SshClient> {
-    let mut record = vps::find_by_name(config_override, vps_key)?
+    let record = vps::find_by_name(config_override, vps_key)?
         .ok_or_else(|| SshCliError::VpsNotFound(vps_key.to_owned()))?;
     // Explicit Target Designation: one choke point for every SFTP subcommand. The
     // lookup has just succeeded and the socket is not open yet, so a refused or timed
     // out connection still reports which host it was aimed at.
     let _ = publish_target(vps_key);
-    apply_sftp_options(&mut record, opts);
     let path = vps::resolve_config_path(config_override)?;
-    let cfg = vps::build_connection_config(&record, Some(&path), opts.replace_host_key);
-    let client = SshClient::connect(cfg).await?;
-    Ok(client)
-}
-
-pub(crate) fn remote_str(p: &Path) -> String {
-    p.to_string_lossy().into_owned()
+    Ok(connect_record(record, opts, &path).await?)
 }

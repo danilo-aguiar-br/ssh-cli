@@ -13,6 +13,8 @@ fn output() -> ExecutionOutput {
         truncated_stdout: false,
         truncated_stderr: true,
         duration_ms: 42,
+        stdout_raw: None,
+        stderr_raw: None,
     }
 }
 
@@ -109,6 +111,7 @@ fn the_sftp_envelope_declares_its_target() {
         bytes: 9,
         duration_ms: 4,
         recursive: false,
+        skipped: 0,
     };
     let s = serde_json::to_string(&v).expect("envelope serializes");
 

@@ -5,11 +5,15 @@
 //!
 //! ssh-cli is **not** a long-lived daemon. Shutdown is **minimal but cooperative**:
 //!
-//! 1. **Detect** — SIGINT (Ctrl+C / `ctrlc`) and SIGTERM (`signal-hook` on Unix).
+//! 1. **Detect** — SIGINT (Ctrl+C / `ctrlc`), SIGTERM and SIGHUP (`signal-hook` on Unix).
 //! 2. **Signal** — set shared [`AtomicBool`] flags (`Release` stores).
 //! 3. **Await** — long loops (exec / SCP / tunnel / VPS) poll [`should_stop`] and
 //!    return; `main` flushes stdio, shuts down the Tokio runtime, then exits
-//!    **130** (SIGINT) or **143** (SIGTERM). Broken pipe → **141** (see `errors`).
+//!    **129** (SIGHUP), **130** (SIGINT) or **143** (SIGTERM). Broken pipe → **141**
+//!    (see `errors`).
+//!    Exec polls on a timer, so a silent remote command does not delay it, and
+//!    first aborts that command, which takes at most three
+//!    [`REMOTE_ABORT_GRACE_MS`] waits.
 //!
 //! ## What we deliberately do *not* do
 //!
@@ -20,14 +24,36 @@
 //!
 //! ## Double signal
 //!
-//! A second SIGINT/SIGTERM sets [`is_force_exit`]. Tunnel aborts outstanding
-//! forwards immediately; other paths already return on the first signal.
+//! A second SIGINT/SIGTERM sets [`is_force_exit`]. Tunnel then drops outstanding
+//! work immediately. The abort of a remote command sends one last KILL and returns
+//! without confirming the end, and the multi-host fan-out waits one
+//! [`REMOTE_ABORT_GRACE_MS`] for each host to
+//! hand over its output before it drops the rest. Other paths already act on the
+//! first signal.
+//!
+//! None of that helps a thread that is writing to a pipe nobody reads, because such a
+//! write cannot be cancelled. If the process is still there after the wait of the
+//! fan-out plus [`RUNTIME_SHUTDOWN_TIMEOUT_SECS`], another thread ends it.
+//!
+//! A call to an OS keyring that never answers cannot be cancelled either. It gets the
+//! same time, but already after the first signal.
+//!
+//! ## Closed terminal
+//!
+//! SIGHUP asks for a stop like SIGTERM, so that a transfer removes its temporary file.
+//! Only the first one counts: when a terminal closes, the shell sends it to its jobs
+//! and the kernel sends it again as the shell exits. Nobody asked for haste there, so
+//! the repetition must not force the exit. Any other signal after it does.
+//!
+//! A process started with `nohup` inherits an ignored SIGHUP, which a handler would
+//! undo. The handler is therefore installed only where the system tells that SIGHUP is
+//! not ignored, which today means Linux; elsewhere it keeps its default action.
 //!
 //! ## Interior mutability (Rules Rust)
 //!
 //! | Primitive | Role | Ordering |
 //! |-----------|------|----------|
-//! | `static AtomicBool` (×3) | cancel / term / force flags | store `Release`, load `Acquire` |
+//! | `static AtomicBool` (×4) | cancel / term / hangup / force flags | store `Release`, load `Acquire` |
 //! | `static AtomicU8` | cooperative hit counter | `Relaxed` (count only; flags publish) |
 //! | `std::sync::Once` | register handlers once | n/a |
 //!
@@ -38,6 +64,9 @@
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Once;
+use std::time::Duration;
+
+use crate::constants::{REMOTE_ABORT_GRACE_MS, RUNTIME_SHUTDOWN_TIMEOUT_SECS};
 
 /// Ensures [`register_handler`] runs at most once (`ctrlc` rejects a second set).
 static REGISTER_ONCE: Once = Once::new();
@@ -54,19 +83,25 @@ static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 /// code can prefer **143** over **130**.
 static FLAG_SIGTERM: AtomicBool = AtomicBool::new(false);
 
+/// Global SIGHUP flag (the terminal closed).
+///
+/// Same `Release`/`Acquire` pair as [`CANCEL_FLAG`], for its own exit code **129**.
+static FLAG_SIGHUP: AtomicBool = AtomicBool::new(false);
+
 /// Set when a second cooperative signal arrives while already cancelling.
 ///
 /// `Release` store / `Acquire` load — tunnel aborts forwards after observing it.
 static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
 
-/// Counts cooperative signals (SIGINT + SIGTERM) for double-signal escalation.
+/// Counts cooperative signals (SIGINT + SIGTERM + the first SIGHUP) for double-signal
+/// escalation.
 ///
 /// Ordering: `Relaxed` — this counter only decides local force-exit escalation;
 /// it does **not** publish dependent data. The actual stop state is published via
 /// `Release` stores on the bool flags above (paired with `Acquire` loads).
 static SIGNAL_HITS: AtomicU8 = AtomicU8::new(0);
 
-/// Registers SIGINT (and Unix SIGTERM) handlers that set cancellation flags.
+/// Registers SIGINT (and Unix SIGTERM and SIGHUP) handlers that set cancellation flags.
 ///
 /// Must be called once **before** any long-running operation and, on the binary
 /// path, **before** the Tokio multi-thread runtime is built (G-UNSAFE-13 /
@@ -91,38 +126,36 @@ fn register_handler_inner() -> Result<()> {
     // Closures capture `'static` references to process atomics (no Arc).
     ctrlc::set_handler(|| {
         note_cooperative_signal(&CANCEL_FLAG, &FORCE_EXIT, "SIGINT");
+        if is_force_exit() {
+            exit_at_deadline();
+        }
     })?;
 
     tracing::debug!("Ctrl+C (SIGINT) handler registered successfully");
 
     #[cfg(unix)]
     {
-        // One SIGTERM path only: atomics inside async-signal-safe callback.
-        // Distinguishes 143 (term flag) from 130 (cancel flag) and escalates
-        // force-exit on a second hit (any cooperative signal via SIGNAL_HITS).
-        // `flag::register` only sets one AtomicBool — insufficient for double-hit.
-        // No tracing/alloc/mutex here — signal-hook low-level runs in async-signal context.
-        // SAFETY:
-        // 1. Contract: `signal_hook::low_level::register` requires the action to be
-        //    async-signal-safe (POSIX): no alloc, no mutex, no panic, no non-safe OS calls.
-        // 2. Callback body: only AtomicBool/AtomicU8 stores and local integer ops
-        //    (async-signal-safe subset); cannot panic.
-        // 3. SIGTERM is not in signal-hook FORBIDDEN set (SIGKILL/SIGSTOP/SIGILL/…).
-        // 4. Binary `main` registers before Tokio multi_thread workers (G-UNSAFE-13);
-        //    library `run()` re-entry is idempotent via REGISTER_ONCE.
-        // 5. See docs.rs signal_hook::low_level::register # Safety.
-        unsafe {
-            signal_hook::low_level::register(signal_hook::consts::SIGTERM, || {
-                // Publish term before counting so a concurrent poll sees stop even
-                // if the second-hit branch races with another handler.
-                FLAG_SIGTERM.store(true, Ordering::Release);
-                let prev = record_signal_hit();
-                if prev >= 1 {
-                    FORCE_EXIT.store(true, Ordering::Release);
+        use signal_hook::consts::{SIGHUP, SIGTERM};
+
+        let (mut arrived, notify) = std::os::unix::net::UnixStream::pair()?;
+        if hangup_is_ignored() == Some(false) {
+            register_stop_signal(SIGHUP, &FLAG_SIGHUP, notify.try_clone()?)?;
+            tracing::debug!("SIGHUP handler registered");
+        }
+        register_stop_signal(SIGTERM, &FLAG_SIGTERM, notify)?;
+        tracing::debug!("SIGTERM handler registered");
+
+        // Forcing the exit is more than a handler may do, so a thread does it.
+        std::thread::Builder::new()
+            .name("ssh-cli-signals".into())
+            .spawn(move || {
+                let mut byte = [0_u8; 1];
+                while std::io::Read::read_exact(&mut arrived, &mut byte).is_ok() {
+                    if is_force_exit() {
+                        exit_at_deadline();
+                    }
                 }
             })?;
-        }
-        tracing::debug!("SIGTERM handler registered");
     }
 
     #[cfg(not(unix))]
@@ -132,6 +165,78 @@ fn register_handler_inner() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Makes `signal` raise `flag`, count towards the forced exit and then write one byte
+/// to `notify`.
+#[cfg(unix)]
+fn register_stop_signal(
+    signal: i32,
+    flag: &'static AtomicBool,
+    notify: std::os::unix::net::UnixStream,
+) -> Result<()> {
+    // Atomics only, inside an async-signal-safe callback. A flag per signal keeps the
+    // exit codes apart, and a second hit of any cooperative signal forces the exit.
+    // `flag::register` only sets one AtomicBool — insufficient for double-hit.
+    // No tracing/alloc/mutex here — signal-hook low-level runs in async-signal context.
+    // SAFETY:
+    // 1. Contract: `signal_hook::low_level::register` requires the action to be
+    //    async-signal-safe (POSIX): no alloc, no mutex, no panic, no non-safe OS calls.
+    // 2. Callback body: only AtomicBool/AtomicU8 operations and local integer ops
+    //    (async-signal-safe subset); cannot panic.
+    // 3. SIGTERM and SIGHUP are not in signal-hook FORBIDDEN set (SIGKILL/SIGSTOP/SIGILL/…).
+    // 4. Binary `main` registers before Tokio multi_thread workers (G-UNSAFE-13);
+    //    library `run()` re-entry is idempotent via REGISTER_ONCE.
+    // 5. See docs.rs signal_hook::low_level::register # Safety.
+    unsafe {
+        signal_hook::low_level::register(signal, move || {
+            // Publish the flag before counting so a concurrent poll sees stop even
+            // if the second-hit branch races with another handler.
+            let repeated = flag.swap(true, Ordering::AcqRel);
+            if repeated && signal == signal_hook::consts::SIGHUP {
+                return;
+            }
+            if record_signal_hit() >= 1 {
+                FORCE_EXIT.store(true, Ordering::Release);
+            }
+        })?;
+    }
+    // Callbacks run in the order they were registered: when the byte arrives, the flags
+    // are set.
+    signal_hook::low_level::pipe::register(signal, notify)?;
+    Ok(())
+}
+
+/// Whether this process inherited an ignored SIGHUP; `None` where the system does not
+/// tell. Must be asked before a handler replaces it.
+#[cfg(unix)]
+fn hangup_is_ignored() -> Option<bool> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))?;
+    // One bit per signal, and signal 1 is the lowest. MIPS has 128 of them.
+    let ignored = u128::from_str_radix(mask.trim(), 16).ok()?;
+    Some(ignored & (1 << (signal_hook::consts::SIGHUP - 1)) != 0)
+}
+
+/// Longest time the normal shutdown may take.
+pub(crate) const SHUTDOWN_LIMIT: Duration =
+    Duration::from_millis(REMOTE_ABORT_GRACE_MS + RUNTIME_SHUTDOWN_TIMEOUT_SECS * 1_000);
+
+/// Gives the normal shutdown the longest time it may take, then ends the process.
+///
+/// Blocks the calling thread, which must have nothing else to do.
+fn exit_at_deadline() -> ! {
+    // Nothing is ever sent: the channel only provides the wait.
+    let (_silent, wait) = std::sync::mpsc::channel::<()>();
+    let _ = wait.recv_timeout(SHUTDOWN_LIMIT);
+    exit_with_signal_code()
+}
+
+/// Ends the process at once, with the code of the signal that arrived.
+pub(crate) fn exit_with_signal_code() -> ! {
+    std::process::exit(signal_exit_code().unwrap_or(crate::errors::exit_codes::EX_SIGINT))
 }
 
 /// Atomically bumps [`SIGNAL_HITS`]; returns the previous count.
@@ -163,7 +268,7 @@ fn note_cooperative_signal(cancel: &AtomicBool, force: &AtomicBool, kind: &str) 
 
 /// Returns `true` if the user pressed Ctrl+C (SIGINT).
 ///
-/// Prefer [`should_stop`] when either SIGINT or SIGTERM should abort work.
+/// Prefer [`should_stop`] when any stop signal should abort work.
 ///
 /// # Examples
 ///
@@ -184,9 +289,16 @@ pub fn is_terminated() -> bool {
     FLAG_SIGTERM.load(Ordering::Acquire)
 }
 
-/// Returns `true` when any cooperative stop signal was observed (SIGINT or SIGTERM).
+/// Returns `true` if the terminal closed (SIGHUP).
+#[must_use]
+pub fn is_hung_up() -> bool {
+    FLAG_SIGHUP.load(Ordering::Acquire)
+}
+
+/// Returns `true` when any cooperative stop signal was observed (SIGINT, SIGTERM or
+/// SIGHUP).
 ///
-/// Use this in hot loops instead of duplicating `is_cancelled() || is_terminated()`.
+/// Use this in hot loops instead of asking for each signal.
 ///
 /// # Examples
 ///
@@ -198,12 +310,13 @@ pub fn is_terminated() -> bool {
 /// ```
 #[must_use]
 pub fn should_stop() -> bool {
-    is_cancelled() || is_terminated()
+    is_cancelled() || is_terminated() || is_hung_up()
 }
 
 /// Returns `true` after a second SIGINT/SIGTERM while shutdown is already in progress.
 ///
-/// Tunnel uses this to abort outstanding forwards without waiting on I/O.
+/// Tunnel uses this to abort outstanding forwards without waiting on I/O, and the
+/// abort of a remote command to stop waiting for the server.
 #[must_use]
 pub fn is_force_exit() -> bool {
     FORCE_EXIT.load(Ordering::Acquire)
@@ -226,6 +339,7 @@ pub fn cancellation_flag() -> &'static AtomicBool {
 pub fn reset_flags_for_tests() {
     CANCEL_FLAG.store(false, Ordering::Release);
     FLAG_SIGTERM.store(false, Ordering::Release);
+    FLAG_SIGHUP.store(false, Ordering::Release);
     FORCE_EXIT.store(false, Ordering::Release);
     SIGNAL_HITS.store(0, Ordering::Relaxed);
 }
@@ -244,13 +358,15 @@ pub fn force_exit_flag() -> &'static AtomicBool {
 
 /// Preferred process exit code after cooperative signal handling.
 ///
-/// Order: SIGTERM (143) > SIGINT (130) > `None` (caller decides).
+/// Order: SIGTERM (143) > SIGINT (130) > SIGHUP (129) > `None` (caller decides).
 #[must_use]
 pub fn signal_exit_code() -> Option<i32> {
     if is_terminated() {
         Some(crate::errors::exit_codes::EX_SIGTERM)
     } else if is_cancelled() {
         Some(crate::errors::exit_codes::EX_SIGINT)
+    } else if is_hung_up() {
+        Some(crate::errors::exit_codes::EX_SIGHUP)
     } else {
         None
     }

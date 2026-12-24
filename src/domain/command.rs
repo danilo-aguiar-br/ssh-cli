@@ -90,7 +90,17 @@ impl<'de> Deserialize<'de> for RemoteCommand {
     }
 }
 
-/// Non-empty private key path.
+/// Text of a path that will be stored in the registry or sent on as text.
+///
+/// # Errors
+/// Returns a [`DomainError`] with code `field` when the path is not valid UTF-8: replacing
+/// the bad bytes would silently name another file.
+pub fn utf8_path<'p>(path: &'p Path, field: &'static str) -> Result<&'p str, DomainError> {
+    path.to_str()
+        .ok_or_else(|| DomainError::new(field, "path is not valid UTF-8"))
+}
+
+/// Non-empty private key path in UTF-8.
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyPath(PathBuf);
@@ -99,11 +109,10 @@ impl KeyPath {
     /// Parses a non-empty key path.
     ///
     /// # Errors
-    /// Returns a [`DomainError`] when the path is empty after trimming.
+    /// Returns a [`DomainError`] when the path is empty after trimming or is not UTF-8.
     pub fn try_new(raw: impl AsRef<Path>) -> Result<Self, DomainError> {
         let p = raw.as_ref();
-        let s = p.to_string_lossy();
-        if s.trim().is_empty() {
+        if utf8_path(p, "key_path")?.trim().is_empty() {
             return Err(DomainError::new("key_path", "key path must not be empty"));
         }
         Ok(Self(p.to_path_buf()))
@@ -133,7 +142,7 @@ impl KeyPath {
         &self.0
     }
 
-    /// Wire string (lossy if non-UTF8).
+    /// Wire string. Nothing is lost: [`Self::try_new`] only accepts UTF-8.
     #[must_use]
     pub fn to_string_lossy_owned(&self) -> String {
         self.0.to_string_lossy().into_owned()

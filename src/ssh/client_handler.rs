@@ -8,11 +8,13 @@
 //! caller to recover after a failed handshake (G-SSH-01).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::constants::AUTH_BANNER_MAX_CHARS;
 use crate::errors::SshCliError;
+use crate::net::is_loopback_name;
 use crate::ssh::connection::ConnectionConfig;
+use crate::ssh::remote_platform::{server_kind, ServerKind};
 
 /// Shared slot for host-key / TOFU failures observed inside the russh handler.
 ///
@@ -50,6 +52,16 @@ pub type ForwardedSink = tokio::sync::mpsc::Sender<russh::Channel<russh::client:
 /// Receiving half of [`ForwardedSink`], held by the client.
 pub type ForwardedSource = tokio::sync::mpsc::Receiver<russh::Channel<russh::client::Msg>>;
 
+/// Why the session ended, as far as the authentication code needs to know.
+pub(crate) struct SessionEnd {
+    /// Text of the server or of the transport error.
+    pub detail: String,
+    /// The server hung up because too many credentials were refused.
+    pub too_many_attempts: bool,
+    /// This side could not use its own key, which ends the session.
+    pub own_key_failed: bool,
+}
+
 /// russh handler with TOFU `known_hosts` (or test-only always-trust when path is absent).
 pub struct ClientHandler {
     host: String,
@@ -58,6 +70,13 @@ pub struct ClientHandler {
     replace_host_key: bool,
     outcome: HostKeyOutcome,
     forwarded: ForwardedSink,
+    /// Address that this client asked the server to listen on; empty without a reverse
+    /// tunnel.
+    reverse_bind: Arc<OnceLock<String>>,
+    /// A refused reverse connection was already reported, so the next ones stay quiet.
+    refusal_reported: bool,
+    server_kind: Arc<OnceLock<ServerKind>>,
+    session_end: Arc<OnceLock<SessionEnd>>,
 }
 
 impl ClientHandler {
@@ -71,7 +90,30 @@ impl ClientHandler {
             replace_host_key: cfg.replace_host_key,
             outcome,
             forwarded,
+            reverse_bind: Arc::new(OnceLock::new()),
+            refusal_reported: false,
+            server_kind: Arc::new(OnceLock::new()),
+            session_end: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Shared slot filled with the server family once the key exchange ends.
+    ///
+    /// Taken before the handler moves into the session task, which owns it from
+    /// then on.
+    pub(crate) fn server_kind_slot(&self) -> Arc<OnceLock<ServerKind>> {
+        Arc::clone(&self.server_kind)
+    }
+
+    /// Shared slot for the address of a reverse tunnel, taken like
+    /// [`Self::server_kind_slot`]. The client fills it before it asks the server to listen.
+    pub(crate) fn reverse_bind_slot(&self) -> Arc<OnceLock<String>> {
+        Arc::clone(&self.reverse_bind)
+    }
+
+    /// Shared slot filled when the session ends, taken like [`Self::server_kind_slot`].
+    pub(crate) fn session_end_slot(&self) -> Arc<OnceLock<SessionEnd>> {
+        Arc::clone(&self.session_end)
     }
 }
 
@@ -82,7 +124,7 @@ impl russh::client::Handler for ClientHandler {
         &mut self,
         server_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // russh 0.65 hands the client either a plain host key or an OpenSSH host
+        // russh hands the client either a plain host key or an OpenSSH host
         // certificate. The certificate arm is unreachable today: `Preferred::DEFAULT`
         // offers no `host_key_certificates`, so the server never presents one. It is
         // still matched exhaustively, by borrow and without a clone, and its embedded
@@ -146,6 +188,62 @@ impl russh::client::Handler for ClientHandler {
         }
     }
 
+    /// Records the server family from its identification line.
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        _names: &russh::Names,
+        session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        // Runs again on every rekey; the first value stands.
+        self.server_kind
+            .get_or_init(|| server_kind(session.remote_sshid()));
+        Ok(())
+    }
+
+    /// Records why the session ended, which russh does not tell to a pending
+    /// authentication.
+    async fn disconnected(
+        &mut self,
+        reason: russh::client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        use russh::client::DisconnectReason;
+
+        let (end, result) = match reason {
+            DisconnectReason::ReceivedDisconnect(info) => {
+                // OpenSSH reports this case as a plain protocol error, so only its
+                // text tells.
+                let too_many_attempts = matches!(
+                    info.reason_code,
+                    russh::Disconnect::NoMoreAuthMethodsAvailable
+                ) || info
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("too many authentication failures");
+                let (detail, _) =
+                    crate::ssh::session_io::truncate_utf8(&info.message, AUTH_BANNER_MAX_CHARS);
+                let end = SessionEnd {
+                    detail: format!("the server said: {detail}"),
+                    too_many_attempts,
+                    own_key_failed: false,
+                };
+                (end, Ok(()))
+            }
+            DisconnectReason::Error(e) => {
+                let end = SessionEnd {
+                    detail: e.to_string(),
+                    too_many_attempts: false,
+                    // The key of the server was read before the authentication began, so
+                    // only a signature of ours can fail like this during it.
+                    own_key_failed: matches!(e, russh::Error::SshKey(_)),
+                };
+                (end, Err(e))
+            }
+        };
+        self.session_end.get_or_init(|| end);
+        result
+    }
+
     async fn auth_banner(
         &mut self,
         banner: &str,
@@ -168,15 +266,16 @@ impl russh::client::Handler for ClientHandler {
         Ok(())
     }
 
-    /// Accepts a `forwarded-tcpip` channel opened by the server (G-TUN-R01).
+    /// Accepts a `forwarded-tcpip` channel of the reverse tunnel that this client asked for
+    /// (G-TUN-R01). `russh` refuses every other kind of inbound channel by itself.
     ///
-    /// Only channels that fit in the bounded queue are accepted. A full queue means
-    /// nobody is draining the reverse forward, so accepting would buffer indefinitely
-    /// on the peer's schedule; rejecting applies backpressure over the wire instead.
+    /// A tunnel asked for on loopback serves only that machine, even when the server
+    /// listens on more interfaces, as `GatewayPorts yes` makes it do. The comparison uses
+    /// the address that was asked for, because the one in this message is up to the server.
     ///
-    /// The default russh implementation accepts unconditionally and drops the
-    /// channel, which for a client that never requested a forward means silently
-    /// letting a server open channels into the process.
+    /// A full queue means nobody is draining the reverse forward, so accepting would buffer
+    /// indefinitely on the peer's schedule; rejecting applies backpressure over the wire
+    /// instead.
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<russh::client::Msg>,
@@ -194,44 +293,27 @@ impl russh::client::Handler for ClientHandler {
             originator_port,
             "server opened forwarded-tcpip channel"
         );
-        match self.forwarded.try_reserve() {
-            Ok(permit) => {
-                reply.accept().await;
-                permit.send(channel);
-                Ok(())
+        let refusal = match self.reverse_bind.get() {
+            None => "no reverse tunnel was asked for",
+            Some(bind) if is_loopback_name(bind) && !is_loopback_name(originator_address) => {
+                "the tunnel was asked for on loopback and this connection came from outside"
             }
-            Err(e) => {
-                tracing::warn!(
-                    err = %e,
-                    connected_address,
-                    connected_port,
-                    "rejecting forwarded-tcpip channel: no active reverse forward or queue full"
-                );
-                reply
-                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
-                    .await;
-                Ok(())
-            }
+            Some(_) => match self.forwarded.try_reserve() {
+                Ok(permit) => {
+                    reply.accept().await;
+                    permit.send(channel);
+                    return Ok(());
+                }
+                Err(_) => "too many connections are waiting for the tunnel",
+            },
+        };
+        if !std::mem::replace(&mut self.refusal_reported, true) {
+            tracing::warn!(
+                originator_address,
+                originator_port,
+                "refused a reverse tunnel connection: {refusal}"
+            );
         }
-    }
-
-    /// Rejects `forwarded-streamlocal` channels.
-    ///
-    /// This CLI only ever requests *outbound* streamlocal channels
-    /// (`--remote-socket`), never a remote Unix-socket listener, so an inbound one
-    /// was not asked for. Accepting and dropping it — the russh default — would make
-    /// the refusal invisible to both sides.
-    async fn server_channel_open_forwarded_streamlocal(
-        &mut self,
-        _channel: russh::Channel<russh::client::Msg>,
-        socket_path: &str,
-        reply: russh::client::ChannelOpenHandle,
-        _session: &mut russh::client::Session,
-    ) -> Result<(), Self::Error> {
-        tracing::warn!(
-            socket_path,
-            "rejecting unsolicited forwarded-streamlocal channel"
-        );
         reply
             .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
             .await;

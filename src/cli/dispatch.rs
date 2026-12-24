@@ -11,9 +11,11 @@ use super::targeting::{
     ExecTargetArgs, HealthTargetArgs,
 };
 use super::{
-    command_tree_json, effective_timeout_ms, generate_completions, read_stdin_if,
-    warn_if_password_argv, CliArgs, Command, OutputFormat, ScpAction, SecretsAction, SftpAction,
+    check_argv_secrets, command_tree_json, effective_timeout_ms, generate_completions,
+    read_auth_secrets, read_stdin_if, CliArgs, Command, OutputFormat, ScpAction, SecretsAction,
+    SftpAction,
 };
+use crate::vps::ensure_single_stdin_secret;
 use anyhow::Result;
 
 /// Runs the requested subcommand; prefer [`crate::commands::run`] from new call sites.
@@ -65,7 +67,7 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
     let global_timeout = args.timeout;
 
     // GAP-AUD-010 / G-AUD-08: warn only when secrets appear on argv (visible in `ps`).
-    warn_if_password_argv(&args);
+    check_argv_secrets(&args)?;
 
     // C2: rejected before any registry read or socket, but *after* the error
     // channel knows whether the caller wants JSON — rejecting earlier produced a
@@ -151,6 +153,12 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                 },
                 config_override.as_deref(),
             )?;
+            // The SSH secrets are read later, and only one of them all may use stdin.
+            ensure_single_stdin_secret(&[
+                sudo_password_stdin,
+                auth.password_stdin,
+                auth.key_passphrase_stdin,
+            ])?;
             let opts = build_exec_options(ExecCommonArgs {
                 steps,
                 auth,
@@ -197,6 +205,12 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                 },
                 config_override.as_deref(),
             )?;
+            // The SSH secrets are read later, and only one of them all may use stdin.
+            ensure_single_stdin_secret(&[
+                su_password_stdin,
+                auth.password_stdin,
+                auth.key_passphrase_stdin,
+            ])?;
             let opts = build_exec_options(ExecCommonArgs {
                 steps,
                 auth,
@@ -234,14 +248,13 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                     ..
                 } => (auth.clone(), *timeout, *json),
             };
-            let key = auth.key_path_string();
-            let password = read_stdin_if(auth.password_stdin, auth.password)?;
-            let key_passphrase = read_stdin_if(auth.key_passphrase_stdin, auth.key_passphrase)?;
             // GAP-SSH-IO-007b: local --json or global --format json → JSON error envelope.
             let json_efetivo = json_local || formato == OutputFormat::Json;
             if json_efetivo {
                 crate::output::set_json_errors(true);
             }
+            let key = auth.key_path_string()?;
+            let (password, key_passphrase) = read_auth_secrets(&auth)?;
             crate::scp::run_scp(
                 action,
                 config_override,
@@ -254,10 +267,7 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                     replace_host_key,
                     json: json_efetivo,
                     use_agent: auth.use_agent,
-                    agent_socket: auth
-                        .agent_socket
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
+                    agent_socket: auth.agent_socket_string()?,
                 },
             )
             .await
@@ -313,13 +323,12 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                     ..
                 } => (auth.clone(), *timeout, *json),
             };
-            let key = auth.key_path_string();
-            let password = read_stdin_if(auth.password_stdin, auth.password)?;
-            let key_passphrase = read_stdin_if(auth.key_passphrase_stdin, auth.key_passphrase)?;
             let json_efetivo = json_local || formato == OutputFormat::Json;
             if json_efetivo {
                 crate::output::set_json_errors(true);
             }
+            let key = auth.key_path_string()?;
+            let (password, key_passphrase) = read_auth_secrets(&auth)?;
             // A6: without `ssh-real` there is no SFTP subsystem to dispatch into. Failing
             // with a typed error keeps the diagnostic build honest — the subcommand still
             // parses, and the caller is told the binary was built without the stack
@@ -353,10 +362,7 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                     replace_host_key,
                     json: json_efetivo,
                     use_agent: auth.use_agent,
-                    agent_socket: auth
-                        .agent_socket
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
+                    agent_socket: auth.agent_socket_string()?,
                     recursive: false, // set from action in run_sftp for upload/download
                 },
             )
@@ -384,9 +390,8 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
             // GAP-SSH-CLI-005: auth parity with exec/scp (stdin + passphrase).
             // Tunnel deadline remains explicit `--timeout-ms` (mandatory bound).
             // Forwards: JoinSet + Semaphore (concurrency::effective_limit).
-            let key = auth.key_path_string();
-            let password = read_stdin_if(auth.password_stdin, auth.password)?;
-            let key_passphrase = read_stdin_if(auth.key_passphrase_stdin, auth.key_passphrase)?;
+            let key = auth.key_path_string()?;
+            let (password, key_passphrase) = read_auth_secrets(&auth)?;
             // E3: `--use-agent` / `--agent-socket` were accepted by clap here and then
             // dropped on the floor, so a host registered for agent auth simply could
             // not open a tunnel. Forwarded now, at parity with exec/scp.
@@ -407,10 +412,7 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                     key,
                     key_passphrase,
                     use_agent: auth.use_agent,
-                    agent_socket: auth
-                        .agent_socket
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
+                    agent_socket: auth.agent_socket_string()?,
                 },
                 timeout_ms,
                 replace_host_key,
@@ -430,9 +432,8 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
             timeout,
         } => {
             // GAP-SSH-CLI-006: auth parity with exec/scp (stdin + key + passphrase).
-            let key = auth.key_path_string();
-            let password = read_stdin_if(auth.password_stdin, auth.password)?;
-            let key_passphrase = read_stdin_if(auth.key_passphrase_stdin, auth.key_passphrase)?;
+            let key = auth.key_path_string()?;
+            let (password, key_passphrase) = read_auth_secrets(&auth)?;
             // Target resolution lives beside the exec-family resolver: deciding
             // *where* a command lands is one responsibility, and it had drifted into
             // two copies with different rules — which is how the read surface kept an
@@ -456,6 +457,8 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
                     .map_err(crate::errors::SshCliError::InvalidArgument)?,
                 key_override: key,
                 key_passphrase_override: key_passphrase,
+                use_agent: auth.use_agent,
+                agent_socket: auth.agent_socket_string()?,
                 replace_host_key,
                 host_source,
             })
@@ -500,13 +503,22 @@ pub async fn dispatch_impl(args: CliArgs) -> Result<()> {
         Command::Tls { json, action } => {
             #[cfg(feature = "tls")]
             {
-                crate::tls::commands::run_tls_command(action, config_override, formato, json).await
+                let timeout = effective_timeout_ms(None, global_timeout)
+                    .map_err(crate::errors::SshCliError::InvalidArgument)?;
+                crate::tls::commands::run_tls_command(
+                    action,
+                    config_override,
+                    formato,
+                    json,
+                    timeout,
+                )
+                .await
             }
             #[cfg(not(feature = "tls"))]
             {
                 let _ = (action, json);
-                Err(crate::errors::SshCliError::tls_msg(
-                    "TLS feature disabled; rebuild with --features tls (default)",
+                Err(crate::errors::SshCliError::InvalidArgument(
+                    "TLS feature disabled; rebuild with --features tls (default)".to_string(),
                 )
                 .into())
             }

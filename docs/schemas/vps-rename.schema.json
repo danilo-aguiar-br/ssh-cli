@@ -59,6 +59,7 @@
           "tls_sni",
           "tls_client_cert",
           "tls_client_key",
+          "tls_ca",
           "tags"
         ]
       },

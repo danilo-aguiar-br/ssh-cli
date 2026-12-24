@@ -12,6 +12,7 @@
 //! than either half alone, and pushed it past the component budget besides.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where the executing host came from, reported by `ExecutionJson::host_source`.
 ///
@@ -172,6 +173,50 @@ pub fn set_resolved_target(target: &ExecTarget) {
 #[must_use]
 pub fn resolved_target() -> Option<ExecTarget> {
     lock_target().clone()
+}
+
+/// Whether *this* process left a remote command whose end was never confirmed.
+///
+/// Process state for the same reason as [`RESOLVED_TARGET`]: the error is rebuilt by
+/// downcast on its way to the emission seam, so a field on it would be lost, and
+/// `print_error_envelope` has no parameter left to carry it.
+///
+/// Concurrent access: independent one-way flag; `Ordering::Relaxed` (no data fence).
+static REMOTE_MAY_STILL_RUN: AtomicBool = AtomicBool::new(false);
+
+/// Records that the remote command may have outlived the abort.
+///
+/// Single-host paths only. A fleet run reports it per host, in
+/// `ExecHostJson::remote_process_may_be_running`, because one flag cannot say which
+/// host it is about.
+pub fn set_remote_may_still_run() {
+    REMOTE_MAY_STILL_RUN.store(true, Ordering::Relaxed);
+}
+
+/// Returns whether the remote command may still be running.
+#[must_use]
+pub fn remote_may_still_run() -> bool {
+    REMOTE_MAY_STILL_RUN.load(Ordering::Relaxed)
+}
+
+/// Whether part of the remote work of *this* process may have taken effect.
+///
+/// Process state for the same reason as [`REMOTE_MAY_STILL_RUN`], and with the same
+/// ordering.
+static REMOTE_WORK_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Records that repeating this invocation may run remote work a second time.
+///
+/// The fleet reports it per host, in `ExecHostJson::retryable`, and sets this one only
+/// when its results could not be printed at all.
+pub fn set_remote_work_done() {
+    REMOTE_WORK_DONE.store(true, Ordering::Relaxed);
+}
+
+/// Returns whether repeating this invocation may run remote work a second time.
+#[must_use]
+pub fn remote_work_done() -> bool {
+    REMOTE_WORK_DONE.load(Ordering::Relaxed)
 }
 
 // Deliberately no test-only reset helper. `serial_test` only serializes serial tests

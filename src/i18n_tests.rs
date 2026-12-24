@@ -128,6 +128,10 @@ fn all_unit_variants_en_nonempty() {
         Message::VpsRegistryEmpty,
         Message::TunnelPressCtrlC,
         Message::ImportCompleted,
+        Message::RemoteMayStillRun,
+        Message::WorkMayBeDone,
+        Message::OutputNotUtf8,
+        Message::ErrorCancelled,
         Message::LocalePreferenceCleared,
         Message::LocaleStatusTitle,
     ];
@@ -143,6 +147,10 @@ fn all_unit_variants_pt_nonempty() {
         Message::VpsRegistryEmpty,
         Message::TunnelPressCtrlC,
         Message::ImportCompleted,
+        Message::RemoteMayStillRun,
+        Message::WorkMayBeDone,
+        Message::OutputNotUtf8,
+        Message::ErrorCancelled,
         Message::LocalePreferenceCleared,
         Message::LocaleStatusTitle,
     ];
@@ -169,6 +177,10 @@ fn en_pt_parity_unit_variants_differ() {
     // Parity: both non-empty and (for pure UI units) not identical.
     for v in [
         Message::VpsRegistryEmpty,
+        Message::RemoteMayStillRun,
+        Message::WorkMayBeDone,
+        Message::OutputNotUtf8,
+        Message::ErrorCancelled,
         Message::LocaleStatusTitle,
         Message::LocalePreferenceCleared,
     ] {
@@ -301,10 +313,10 @@ fn localized_error_text_is_none_for_untranslated_codes() {
 
     // Machine-facing plumbing keeps the English Display: returning `None` here is
     // what makes the human branch fail open instead of printing an empty line.
-    let err = SshCliError::Io(std::io::Error::other("disk"));
+    let err = SshCliError::XdgDirectory;
     assert!(
         crate::i18n::localized_error_text(&err).is_none(),
-        "io must fall back to the English Display"
+        "xdg_directory must fall back to the English Display"
     );
 }
 

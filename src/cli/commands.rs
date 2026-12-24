@@ -91,7 +91,7 @@ pub enum Command {
         /// Timeout override in milliseconds.
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
-        /// Shell comment appended for audit trails.
+        /// Shell comment sent on its own line before the command, for audit trails.
         #[arg(long)]
         description: Option<String>,
     },
@@ -132,7 +132,7 @@ pub enum Command {
         /// SSH authentication overrides (password/key/passphrase).
         #[command(flatten)]
         auth: SshAuthArgs,
-        /// Sudo password override.
+        /// Sudo password for every host of this call, over the stored one.
         #[arg(
             long,
             alias = "sudoPassword",
@@ -140,13 +140,13 @@ pub enum Command {
             conflicts_with = "sudo_password_stdin"
         )]
         sudo_password: Option<String>,
-        /// Reads the sudo password from stdin.
+        /// Reads the sudo password from stdin, for every host of this call.
         #[arg(long, action = ArgAction::SetTrue)]
         sudo_password_stdin: bool,
         /// Timeout override in milliseconds.
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
-        /// Shell comment appended for audit.
+        /// Shell comment sent on its own line before the command, for audit trails.
         #[arg(long)]
         description: Option<String>,
     },
@@ -186,7 +186,7 @@ pub enum Command {
         /// SSH authentication overrides (password/key/passphrase).
         #[command(flatten)]
         auth: SshAuthArgs,
-        /// Su password override.
+        /// Su password for every host of this call, over the stored one.
         #[arg(
             long,
             alias = "suPassword",
@@ -194,13 +194,13 @@ pub enum Command {
             conflicts_with = "su_password_stdin"
         )]
         su_password: Option<String>,
-        /// Reads the su password from stdin.
+        /// Reads the su password from stdin, for every host of this call.
         #[arg(long, action = ArgAction::SetTrue)]
         su_password_stdin: bool,
         /// Timeout override.
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
-        /// Shell comment appended for audit.
+        /// Shell comment sent on its own line before the command, for audit trails.
         #[arg(long)]
         description: Option<String>,
     },

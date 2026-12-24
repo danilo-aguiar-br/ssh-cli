@@ -7,7 +7,8 @@
 //!
 //! 1. CLI `--lang` flag (validated BCP47; must negotiate to a supported locale)
 //! 2. Persisted preference (`<config_dir>/lang`, XDG; 0o600 when written) via `locale set`
-//! 3. OS locale via `sys_locale::get_locale()` (never raw `LANG` / `LC_*` in portable code)
+//! 3. OS preference list via `sys_locale::get_locales()` (never raw `LANG` / `LC_*` in
+//!    portable code): the first entry with a translation wins, and `C` / `POSIX` ends it
 //! 4. Fallback: [`Language::English`] (`en`)
 //!
 //! `SSH_CLI_LANG` is a **historical constant name only** — not read as a product
@@ -47,7 +48,7 @@ pub enum LocaleSource {
     EnvVar,
     /// XDG (or override) `lang` preference file (`locale set`).
     Persisted,
-    /// `sys_locale::get_locale()`.
+    /// `sys_locale::get_locales()`.
     System,
     /// Deterministic default (`en`).
     Default,
@@ -74,7 +75,7 @@ pub struct LocaleResolution {
     pub language: Language,
     /// Winning precedence layer.
     pub source: LocaleSource,
-    /// Raw OS locale string when layer was system (if any).
+    /// OS preference that has a translation, or the first one when none has.
     pub system_raw: Option<String>,
     /// Raw persisted file content when present.
     pub persisted_raw: Option<String>,
@@ -82,6 +83,21 @@ pub struct LocaleResolution {
 
 /// File name for the persisted language preference (sibling of `config.toml`).
 pub const LANG_PREFERENCE_FILE: &str = crate::constants::LANG_PREFERENCE_FILE_NAME;
+
+/// Walks the OS preference list, best first, up to the first one with a translation.
+///
+/// `C` and `POSIX` ask for untranslated text, so nothing after them counts.
+fn negotiate_system(preferences: &[String]) -> Option<(Language, &str)> {
+    preferences
+        .iter()
+        .take_while(|raw| !is_posix_locale(&normalize_raw_locale(raw)))
+        .find_map(|raw| negotiate_code(raw).map(|language| (language, raw.as_str())))
+}
+
+/// Whether a normalized locale is the POSIX "no language" value.
+fn is_posix_locale(normalized: &str) -> bool {
+    normalized.eq_ignore_ascii_case("c") || normalized.eq_ignore_ascii_case("posix")
+}
 
 /// Resolves language using the CLI / XDG / OS / default precedence hierarchy.
 ///
@@ -99,7 +115,11 @@ pub fn resolve_language_detailed(
     force_lang: Option<&str>,
     config_dir_override: Option<&Path>,
 ) -> LocaleResolution {
-    let system_raw = sys_locale::get_locale();
+    let preferences: Vec<String> = sys_locale::get_locales().collect();
+    let system = negotiate_system(&preferences);
+    let system_raw = system
+        .map(|(_, raw)| raw.to_owned())
+        .or_else(|| preferences.first().cloned());
     let persisted_raw = read_persisted_lang(config_dir_override);
 
     // Layer 1: CLI --lang
@@ -147,28 +167,24 @@ pub fn resolve_language_detailed(
     }
 
     // Layer 4: OS via sys-locale (cross-platform abstraction — never raw LANG)
-    if let Some(ref locale) = system_raw {
-        match negotiate_code(locale) {
-            Some(language) => {
-                return LocaleResolution {
-                    language,
-                    source: LocaleSource::System,
-                    system_raw,
-                    persisted_raw,
-                };
-            }
-            None => {
-                tracing::warn!(
-                    target: "ssh_cli::locale",
-                    system_locale = %locale,
-                    "OS locale did not negotiate to a supported language; using default en"
-                );
-            }
-        }
+    if let Some((language, _)) = system {
+        return LocaleResolution {
+            language,
+            source: LocaleSource::System,
+            system_raw,
+            persisted_raw,
+        };
+    }
+    if preferences.is_empty() {
+        tracing::warn!(
+            target: "ssh_cli::locale",
+            "the OS reported no locale (container/distroless/WASM); using default en"
+        );
     } else {
         tracing::warn!(
             target: "ssh_cli::locale",
-            "sys_locale::get_locale returned None (container/distroless/WASM); using default en"
+            system_locales = ?preferences,
+            "no OS locale negotiated to a supported language; using default en"
         );
     }
 
@@ -225,7 +241,7 @@ pub fn parse_language_identifier(raw: &str) -> Option<LanguageIdentifier> {
         return None;
     }
     // POSIX "C" / "POSIX" are not user language preferences.
-    if normalized.eq_ignore_ascii_case("c") || normalized.eq_ignore_ascii_case("posix") {
+    if is_posix_locale(&normalized) {
         return None;
     }
     LanguageIdentifier::from_str(&normalized).ok()

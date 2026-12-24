@@ -74,7 +74,7 @@ pub fn write_active_vps(config_path: &Path, name: &str) -> SshCliResult<()> {
     tmp.as_file().sync_data()?;
     tmp.persist(&active_file)
         .map_err(|e| SshCliError::Io(e.error))?;
-    super::config_io::sync_parent_dir(&parent_dir);
+    crate::fs_perm::sync_parent_dir(&parent_dir);
     Ok(())
 }
 

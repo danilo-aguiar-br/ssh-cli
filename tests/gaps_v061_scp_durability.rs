@@ -37,12 +37,14 @@ fn the_two_flags_are_independent() {
         duration_ms: 1,
         mtime_preserved: false,
         durable: true,
+        skipped: 0,
     };
     let only_durability_lost = TransferResult {
         bytes_transferred: 10,
         duration_ms: 1,
         mtime_preserved: true,
         durable: false,
+        skipped: 0,
     };
     assert!(!only_mtime_lost.mtime_preserved && only_mtime_lost.durable);
     assert!(only_durability_lost.mtime_preserved && !only_durability_lost.durable);

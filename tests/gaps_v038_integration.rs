@@ -506,8 +506,8 @@ fn gap_dep_002_russh_patched_no_lock() {
         if line == "name = \"russh\"" {
             if let Some(v) = lines.next() {
                 // Floor derived from the advisories, not from a list of known-good lines:
-                // RUSTSEC-2026-0495 is patched in `>=0.65.0` and RUSTSEC-2026-0492 in
-                // `>=0.63.1`. The old allowlist still accepted 0.62.x after both landed.
+                // GHSA-2g9f-8rqf-xc75 and GHSA-m769-ww2m-fh88 are patched in 0.67.0,
+                // which was yanked, so 0.67.1 is the first release that can be used.
                 let parsed: Vec<u64> = v
                     .trim_start_matches("version = \"")
                     .trim_end_matches('"')
@@ -515,8 +515,8 @@ fn gap_dep_002_russh_patched_no_lock() {
                     .map(|part| part.parse().unwrap_or(0))
                     .collect();
                 assert!(
-                    parsed.as_slice() >= [0, 65, 0].as_slice(),
-                    "russh must be at or above the 0.65.0 security floor: {v}"
+                    parsed.as_slice() >= [0, 67, 1].as_slice(),
+                    "russh must be at or above the 0.67.1 security floor: {v}"
                 );
                 found = true;
                 break;

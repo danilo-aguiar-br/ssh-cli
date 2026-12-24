@@ -57,9 +57,14 @@ pub async fn run_exec(
     for s in &opts.steps {
         validate_command_length(s.as_str(), vps.max_command_chars.wire())?;
     }
-    let cfg = build_connection_config(&vps, Some(&path), opts.replace_host_key);
-    let client: Box<dyn SshClientTrait> = <SshClient as SshClientTrait>::connect(cfg).await?;
-    run_exec_with_client_steps(&vps, &cmd, &opts.steps, client, format, json, &target).await
+    let client = connect_vps(&vps, &path, opts.replace_host_key).await?;
+    // `#` is not a comment in cmd.exe, which would try to run the description.
+    let sent = if client.is_windows_server() {
+        command
+    } else {
+        cmd.as_str()
+    };
+    run_exec_with_client_steps(&vps, sent, &opts.steps, client, format, json, &target).await
 }
 
 /// Testable version of `run_exec`.
@@ -79,40 +84,6 @@ pub async fn run_exec_with_client(
     run_exec_with_client_steps(vps, command, &[], client, format, json, &target).await
 }
 
-/// One remote step ready for the wire.
-///
-/// `label` is the raw command the caller typed; `packed` is what actually goes over
-/// the channel (plain for `exec`, `sudo -S … sh -c` / `su - -c` for the elevated
-/// paths, with the password on stdin). Keeping both apart lets every elevation kind
-/// share one step loop while output still shows the command the user wrote.
-pub(crate) struct PreparedStep {
-    /// Raw command echoed in JSON (`command`) and in the text step header.
-    label: String,
-    /// Wire form plus optional stdin payload (zeroized on drop).
-    packed: PackedCommand,
-}
-
-impl PreparedStep {
-    /// Step with no elevation wrapper (`exec`).
-    pub(crate) fn plain(command: &str) -> Self {
-        Self {
-            label: command.to_owned(),
-            packed: PackedCommand {
-                command: command.to_owned(),
-                stdin: None,
-            },
-        }
-    }
-
-    /// Step from an already packed elevation command (`sudo-exec` / `su-exec`).
-    pub(crate) fn packed(label: &str, packed: PackedCommand) -> Self {
-        Self {
-            label: label.to_owned(),
-            packed,
-        }
-    }
-}
-
 /// Builds `primary + --step …` as raw command strings (description only on the primary).
 pub(crate) fn step_labels(command: &str, steps: &[crate::domain::RemoteCommand]) -> Vec<String> {
     let mut out = Vec::with_capacity(1 + steps.len());
@@ -121,7 +92,40 @@ pub(crate) fn step_labels(command: &str, steps: &[crate::domain::RemoteCommand])
     out
 }
 
-/// G-O3: runs every prepared step on **one** SSH session, then disconnects.
+/// Prints what one step produced: one JSON document, or one text block.
+///
+/// `step` is the index and the command as the caller typed it. It is set only when
+/// the run has several steps, because a single step emits a plain document (G8).
+fn emit_step(
+    output: &ExecutionOutput,
+    step: Option<(usize, &str)>,
+    as_json: bool,
+    target: &crate::json_wire::ExecTarget,
+) -> std::io::Result<()> {
+    match step {
+        None if as_json => crate::output::print_execution_output_json(output, target),
+        None => crate::output::print_execution_output(output),
+        Some((i, command)) if as_json => {
+            let mut v =
+                serde_json::to_value(crate::json_wire::ExecutionJson::with_target(output, target))
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("step".into(), serde_json::json!(i));
+                obj.insert("command".into(), serde_json::json!(command));
+            }
+            crate::output::print_json_value(&v)
+        }
+        Some((i, command)) => {
+            crate::output::write_line_fmt(format_args!("--- step {i}: {command} ---"))?;
+            crate::output::print_execution_output(output)
+        }
+    }
+}
+
+/// G-O3: runs every step on **one** SSH session, then disconnects.
+///
+/// `labels` are the commands as the caller typed them; `elevation` turns each one
+/// into what goes over the channel, so output still shows the command the user wrote.
 ///
 /// Shared by `exec`, `sudo-exec` and `su-exec`: the elevated paths used to ignore
 /// `--step` entirely and still exit 0, which reported a partial run as a full one.
@@ -133,9 +137,17 @@ pub(crate) fn step_labels(command: &str, steps: &[crate::domain::RemoteCommand])
 /// the fingerprint of a host name having been promoted to a command, so continuing
 /// would run the remaining steps against a machine the caller never designated.
 /// Every other non-zero exit, at any index, keeps the run-everything contract.
-pub(crate) async fn run_prepared_steps(
+///
+/// A step cut short by the deadline, a lost session or a signal still prints what it
+/// had written before the error is returned. So does a step that ended without an exit
+/// status, which also stops the run: nothing tells whether it worked.
+///
+/// Once a command has finished, any later failure marks the remote work as done, so the
+/// error envelope never offers to run the finished steps again.
+pub(crate) async fn run_steps(
     vps: &VpsRecord,
-    steps: Vec<PreparedStep>,
+    labels: Vec<String>,
+    elevation: Elevation,
     mut client: Box<dyn SshClientTrait>,
     format: OutputFormat,
     json: bool,
@@ -144,86 +156,77 @@ pub(crate) async fn run_prepared_steps(
     if crate::signals::should_stop() {
         return Err(cancelled_err());
     }
+    if !matches!(elevation, Elevation::None) {
+        if let Err(e) = refuse_elevation_on_windows(&*client) {
+            let _ = client.disconnect().await;
+            return Err(e.into());
+        }
+    }
+    client.set_abort_elevation(elevation.clone());
     let max_out = effective_limit(vps.max_output_chars.wire());
     let as_json = format == OutputFormat::Json || json;
-    let multi = steps.len() > 1;
-    let mut last_output: Option<ExecutionOutput> = None;
+    let multi = labels.len() > 1;
     let mut failed: Option<(i32, String)> = None;
-    for (i, mut step) in steps.into_iter().enumerate() {
+    for (i, label) in labels.iter().enumerate() {
         if crate::signals::should_stop() {
+            if i > 0 {
+                crate::json_wire::set_remote_work_done();
+            }
             let _ = client.disconnect().await;
             return Err(cancelled_err());
         }
         tracing::debug!(step = i, "exec multi-cmd step");
-        // Move stdin out so the password is written once and zeroized by `run_command`.
-        let stdin = step.packed.take_stdin();
-        match client
-            .run_command(&step.packed.command, max_out, stdin)
-            .await
-        {
+        let step = multi.then_some((i, label.as_str()));
+        match client.run_packed(elevation.pack(label), max_out).await {
             Ok(output) => {
                 if let Some(code) = output.exit_code {
                     if code != 0 && failed.is_none() {
                         failed = Some((code, output.stderr.clone()));
                     }
-                    // GAP-SSH-EXEC-ARGC-001 rule 6: 127 on step *zero* is the
-                    // signature of the misdirection itself. When a host name is
-                    // promoted to a command, the shell answers `command not found`
-                    // and every later `--step` then runs on a machine nobody named,
-                    // which is exactly how one incident aggregated to exit 0.
-                    //
-                    // Scoped to index zero on purpose. A later step returning 127 is
-                    // an ordinary missing binary and keeps the existing contract:
-                    // remaining steps run so their output is not lost. Index zero is
-                    // different because nothing has been established yet — there is
-                    // no evidence the session is aimed where the caller believes.
-                    if i == 0 && code == 127 {
-                        let _ = client.disconnect().await;
-                        return Err(SshCliError::CommandFailed {
-                            exit_code: code,
-                            stderr: output.stderr,
-                        }
-                        .into());
-                    }
                 }
-                // G8: multi-step emits one document per step (JSON and text alike);
-                // single-step must emit exactly one object, printed after the loop.
-                if multi && as_json {
-                    let mut v = serde_json::to_value(crate::json_wire::ExecutionJson::with_target(
-                        &output, target,
-                    ))
-                    .unwrap_or_else(|_| serde_json::json!({}));
-                    if let Some(obj) = v.as_object_mut() {
-                        obj.insert("step".into(), serde_json::json!(i));
-                        obj.insert("command".into(), serde_json::json!(step.label));
+                // Printed even when the step failed: a non-zero remote exit still
+                // produced output the caller needs.
+                if let Err(e) = emit_step(&output, step, as_json, target) {
+                    crate::json_wire::set_remote_work_done();
+                    let _ = client.disconnect().await;
+                    return Err(e.into());
+                }
+                if output.exit_code.is_none() {
+                    if i > 0 {
+                        crate::json_wire::set_remote_work_done();
                     }
-                    crate::output::print_json_value(&v)?;
-                } else if multi {
-                    crate::output::write_line_fmt(format_args!(
-                        "--- step {i}: {} ---",
-                        step.label
-                    ))?;
-                    crate::output::print_execution_output(&output)?;
-                } else {
-                    last_output = Some(output);
+                    let _ = client.disconnect().await;
+                    return Err(SshCliError::ExitStatusMissing.into());
+                }
+                // GAP-SSH-EXEC-ARGC-001 rule 6: 127 on step *zero* is the
+                // signature of the misdirection itself. When a host name is
+                // promoted to a command, the shell answers `command not found`
+                // and every later `--step` then runs on a machine nobody named,
+                // which is exactly how one incident aggregated to exit 0.
+                // `failed` already holds the 127, so leaving the loop reports it.
+                if is_step_zero_not_found(i, output.exit_code) {
+                    break;
                 }
             }
             Err(e) => {
+                if client.remote_may_still_run() {
+                    crate::json_wire::set_remote_may_still_run();
+                }
+                if i > 0 || client.command_started() {
+                    crate::json_wire::set_remote_work_done();
+                }
+                if let Some(partial) = client.take_partial_output() {
+                    // The error of the command outranks a failure to print.
+                    if let Err(io) = emit_step(&partial, step, as_json, target) {
+                        tracing::warn!(err = %io, "could not print the partial output");
+                    }
+                }
                 let _ = client.disconnect().await;
                 return Err(e.into());
             }
         }
     }
     let _ = client.disconnect().await;
-    // Print before failing: a non-zero remote exit still produced output the caller
-    // needs (parity with the previous single-command elevated path).
-    if let Some(output) = last_output {
-        if as_json {
-            crate::output::print_execution_output_json(&output, target)?;
-        } else {
-            crate::output::print_execution_output(&output)?;
-        }
-    }
     if let Some((code, stderr)) = failed {
         return Err(SshCliError::CommandFailed {
             exit_code: code,
@@ -244,9 +247,6 @@ pub async fn run_exec_with_client_steps(
     json: bool,
     target: &crate::json_wire::ExecTarget,
 ) -> Result<()> {
-    let prepared = step_labels(command, steps)
-        .iter()
-        .map(|c| PreparedStep::plain(c))
-        .collect();
-    run_prepared_steps(vps, prepared, client, format, json, target).await
+    let labels = step_labels(command, steps);
+    run_steps(vps, labels, Elevation::None, client, format, json, target).await
 }

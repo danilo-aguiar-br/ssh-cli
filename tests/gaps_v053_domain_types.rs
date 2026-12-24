@@ -37,8 +37,8 @@ fn walk_src_rs() -> Vec<(PathBuf, String)> {
 fn g_dom_01_four_crates_declared_with_features() {
     let toml = read_cargo_toml();
     assert!(
-        toml.contains("chrono") && toml.contains("0.4.45") && toml.contains("serde"),
-        "chrono 0.4.45 + serde required"
+        toml.contains("time = { version = \"0.3.53\"") && toml.contains("\"parsing\""),
+        "time 0.3.53 + parsing required"
     );
     assert!(
         toml.contains("uuid")

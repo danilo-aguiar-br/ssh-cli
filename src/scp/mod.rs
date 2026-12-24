@@ -9,7 +9,7 @@
 //! # Workload classification
 //!
 //! **I/O-bound** (network + disk). Multi-host `--all` / `--hosts` uses
-//! [`crate::concurrency::map_bounded`] via [`crate::vps::resolve_host_jobs`]
+//! [`crate::concurrency::map_bounded_with`] via [`crate::vps::resolve_host_jobs`]
 //! (one permit = one SSH **session**).
 //!
 //! **Multi-file (G-PAR-47):** one host, N files → **one** `connect`, serial
@@ -20,12 +20,14 @@
 //! multi-file session reuse. Batch JSON even when `--hosts` has one name (G-PAR-36).
 
 use crate::cli::ScpAction;
-use crate::errors::SshCliError;
+use crate::errors::{HostVerdict, SshCliError};
 use crate::i18n::{self, Message};
 use crate::output;
-use crate::ssh::client::{SshClient, SshClientTrait};
+use crate::ssh::client::{SshClient, SshClientTrait, TransferResult};
+use crate::ssh::scp_wire::scp_file_name;
+use crate::ssh::sftp_path::remote_str;
 use crate::vps;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod batch;
 mod multi_host;
@@ -75,6 +77,55 @@ pub struct HostScpResult {
     pub local: Option<String>,
     /// Error detail.
     pub error: Option<String>,
+    /// Code and repeatability of the failure; `None` when `ok`.
+    pub verdict: Option<crate::errors::HostVerdict>,
+}
+
+impl HostScpResult {
+    /// Row of one transfer, from what the client returned.
+    pub(crate) fn from_transfer(
+        name: String,
+        local: &Path,
+        result: Result<TransferResult, SshCliError>,
+    ) -> Self {
+        let local = Some(local.display().to_string());
+        match result {
+            Ok(t) => Self {
+                name,
+                ok: true,
+                bytes: Some(t.bytes_transferred),
+                duration_ms: Some(t.duration_ms),
+                local,
+                error: None,
+                verdict: None,
+            },
+            Err(e) => Self::failed(name, local, &e),
+        }
+    }
+
+    /// Row of a host or file that failed: the only place that fills `error` and `verdict`.
+    pub(crate) fn failed(name: String, local: Option<String>, err: &SshCliError) -> Self {
+        Self {
+            name,
+            ok: false,
+            bytes: None,
+            duration_ms: None,
+            local,
+            error: Some(i18n::host_error_text(err)),
+            verdict: Some(HostVerdict::of(err)),
+        }
+    }
+}
+
+/// Opens the session of one registered host.
+async fn connect_host(
+    record: &vps::model::VpsRecord,
+    config: &Path,
+    replace_host_key: bool,
+) -> Result<Box<dyn SshClientTrait>, SshCliError> {
+    let cfg = vps::build_connection_config(record, Some(config), replace_host_key);
+    let client: Box<dyn SshClientTrait> = <SshClient as SshClientTrait>::connect(cfg).await?;
+    Ok(client)
 }
 
 /// Runs the SCP subcommand (upload/download), single host, multi-file, or multi-host.
@@ -88,7 +139,7 @@ pub async fn run_scp(
     opts: ScpOptions,
 ) -> anyhow::Result<()> {
     if crate::signals::should_stop() {
-        return Err(anyhow::anyhow!(crate::constants::OPERATION_CANCELLED_MSG));
+        return Err(SshCliError::Cancelled.into());
     }
 
     match action {
@@ -141,7 +192,8 @@ pub async fn run_scp(
                     path_a: local,
                     path_b: remote,
                 } => {
-                    // GAP-SSH-SCP-001 / SCP-019: validate file local antes do connect.
+                    // GAP-SSH-SCP-001 / SCP-019: check both paths before connecting.
+                    remote_str(&remote)?;
                     if local.is_dir() {
                         return Err(SshCliError::InvalidArgument(
                             crate::constants::SCP_UPLOAD_FILE_ONLY_MSG.to_string(),
@@ -151,6 +203,7 @@ pub async fn run_scp(
                     if !local.is_file() {
                         return Err(SshCliError::FileNotFound(local.display().to_string()).into());
                     }
+                    scp_file_name(&local, false)?;
 
                     if selection.is_batch() {
                         return run_scp_all_upload(
@@ -185,14 +238,7 @@ pub async fn run_scp(
                     apply_scp_options(&mut record, &opts);
 
                     let path = crate::vps::resolve_config_path(config_override.as_deref())?;
-                    let cfg = crate::vps::build_connection_config(
-                        &record,
-                        Some(&path),
-                        opts.replace_host_key,
-                    );
-
-                    let client: Box<dyn SshClientTrait> =
-                        <SshClient as SshClientTrait>::connect(cfg).await?;
+                    let client = connect_host(&record, &path, opts.replace_host_key).await?;
                     run_scp_upload_with_client(&target, &local, &remote, client, opts.json).await?;
                 }
             }
@@ -246,6 +292,7 @@ pub async fn run_scp(
                     path_a: remote,
                     path_b: local,
                 } => {
+                    remote_str(&remote)?;
                     if selection.is_batch() {
                         return run_scp_all_download(
                             &selection,
@@ -285,14 +332,7 @@ pub async fn run_scp(
                     apply_scp_options(&mut record, &opts);
 
                     let path = crate::vps::resolve_config_path(config_override.as_deref())?;
-                    let cfg = crate::vps::build_connection_config(
-                        &record,
-                        Some(&path),
-                        opts.replace_host_key,
-                    );
-
-                    let client: Box<dyn SshClientTrait> =
-                        <SshClient as SshClientTrait>::connect(cfg).await?;
+                    let client = connect_host(&record, &path, opts.replace_host_key).await?;
                     run_scp_download_with_client(&target, &remote, &local, client, opts.json)
                         .await?;
                 }
@@ -302,33 +342,22 @@ pub async fn run_scp(
     Ok(())
 }
 
-/// G-PAR-51: reject directories / missing files via `tokio::fs` (async path).
+/// Applies the command-line credentials to one host, under the same rules as `exec`.
 pub(crate) fn apply_scp_options(record: &mut crate::vps::model::VpsRecord, opts: &ScpOptions) {
     // G-MEM-SCP: borrow opts (often behind Arc) and clone secrets into the record.
     // Prefer Arc fan-out over cloning ScpOptions per host.
-    if let Some(ref pwd) = opts.password {
-        record.password = pwd.clone();
-    }
-    if let Some(ref k) = opts.key {
-        if let Ok(kp) = crate::domain::KeyPath::try_new(k.as_str()) {
-            record.key_path = Some(kp);
-        }
-    }
-    if let Some(ref kp) = opts.key_passphrase {
-        record.key_passphrase = Some(kp.clone());
-    }
-    // G-TYPE-18: timeout already TimeoutMs at the options boundary.
-    if let Some(t) = opts.timeout {
-        record.timeout_ms = t;
-    }
-    // G-SFTP-17: agent parity with exec/sftp (CLI/XDG — not env store).
-    if opts.use_agent {
-        record.use_agent = true;
-    }
-    if let Some(ref sock) = opts.agent_socket {
-        record.agent_socket = Some(sock.clone());
-        record.use_agent = true;
-    }
+    vps::apply_overrides(
+        record,
+        vps::AuthOverrides {
+            password: opts.password.clone(),
+            timeout: opts.timeout,
+            key_path: opts.key.clone(),
+            key_passphrase: opts.key_passphrase.clone(),
+            use_agent: opts.use_agent,
+            agent_socket: opts.agent_socket.clone(),
+            ..Default::default()
+        },
+    );
 }
 
 /// Testable SCP upload that accepts the client as a parameter.

@@ -276,6 +276,34 @@ fn warn_exposed_once(dir: &Path, mode: u32, reason: &'static str) {
     }
 }
 
+/// Refuses to write a file over a file of the profile or over something that is not a
+/// regular file.
+///
+/// The write ends in a rename, which would replace a FIFO, a device or a link to a
+/// folder with a plain file. A link to a regular file is accepted: the rename replaces
+/// the link and leaves its target alone. A path that cannot be inspected is left for
+/// the write itself to report.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] when the destination exists and is not a regular file
+/// or belongs to the profile, and the errors of resolving the folder of the profile.
+pub fn refuse_special_destination(path: &Path) -> SshCliResult<()> {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            let kind = if meta.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            };
+            Err(SshCliError::InvalidArgument(format!(
+                "local destination is {kind}: {}",
+                path.display()
+            )))
+        }
+        _ => crate::vps::refuse_profile_destination(path),
+    }
+}
+
 /// Permission bits (`& 0o777`) of `path`, or `None` when the path cannot be read
 /// or the platform has no POSIX mode bits.
 #[must_use]
@@ -334,6 +362,84 @@ pub fn write_secret_file_atomic(path: &Path, data: &[u8]) -> SshCliResult<()> {
     // Re-apply after rename; the temp file already carried the restricted mode.
     set_secret_file_mode(path)?;
     Ok(())
+}
+
+/// File behind `path`, when `path` is a link that belongs to the current user.
+///
+/// `None` means that a write goes to `path` itself: it is no link, or somebody else owns
+/// the link and could aim it at a file of ours. Outside Unix no link is followed.
+///
+/// # Errors
+/// [`SshCliError::Io`] when the link leads nowhere, or to a file of another user: a save
+/// replaces the file, so its owner would lose access to it.
+pub(crate) fn own_link_target(path: &Path) -> SshCliResult<Option<std::path::PathBuf>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let user = rustix::process::geteuid().as_raw();
+        let is_ours = std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_symlink() && meta.uid() == user);
+        if !is_ours {
+            return Ok(None);
+        }
+        let (target, owner) = std::fs::canonicalize(path)
+            .and_then(|target| std::fs::metadata(&target).map(|meta| (target, meta.uid())))
+            .map_err(|e| SshCliError::Io(e).at_path("cannot follow the link", path))?;
+        if owner != user {
+            let denied = SshCliError::Io(std::io::ErrorKind::PermissionDenied.into());
+            return Err(denied.at_path(
+                "cannot save the registry, which is a link to a file of another user",
+                &target,
+            ));
+        }
+        Ok(Some(target))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+/// Removes the file at `path`, or the link itself when it is one. A missing file is fine.
+pub(crate) fn remove_if_present(path: &Path) -> SshCliResult<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(SshCliError::Io(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Flushes the directory entry of a file that was just renamed into `parent_dir`.
+///
+/// The rename is atomic, but the entry is not durable until the directory is flushed.
+/// A failure is only a warning: several filesystems refuse it and the rename already
+/// took effect. Outside Unix a directory cannot be opened, so nothing happens there.
+/// Returns whether the entry is known to be on stable storage.
+pub(crate) fn sync_parent_dir(parent_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let dir = if parent_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent_dir
+        };
+        match std::fs::File::open(dir).and_then(|handle| handle.sync_all()) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    err = %e,
+                    dir = %dir.display(),
+                    "parent dir fsync failed; write may not survive a crash"
+                );
+                false
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent_dir;
+        false
+    }
 }
 
 /// Compile-time alias for call sites that need the raw secret-file mode integer.

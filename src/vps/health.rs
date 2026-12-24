@@ -4,17 +4,18 @@
 //! SSH health-check (single host + multi-host bounded fan-out).
 //!
 //! Workload: **I/O-bound** connect probe. Multi-host uses
-//! [`crate::concurrency::map_bounded`] (Semaphore + JoinSet). Doctor reuses
+//! [`crate::concurrency::map_bounded_with`] (Semaphore + JoinSet). Doctor reuses
 //! [`collect_health_check_batch`] for `--probe-ssh`.
 
+use super::exec_ops::connect_vps;
+use super::model::VpsRecord;
 use super::{
-    apply_overrides, build_connection_config, load, resolve_config_path, resolve_host_jobs,
-    use_json, HostSelection,
+    apply_overrides, load, resolve_config_path, resolve_host_jobs, use_json, AuthOverrides,
+    HostSelection,
 };
 use crate::cli::OutputFormat;
-use crate::errors::{finish_batch, SshCliError};
+use crate::errors::{finish_batch, HostVerdict, SshCliError};
 use crate::output;
-use crate::ssh::client::{SshClient, SshClientTrait};
 use anyhow::Result;
 use secrecy::SecretString;
 use std::path::PathBuf;
@@ -45,6 +46,10 @@ pub struct HealthCheckRequest {
     pub key_override: Option<String>,
     /// Key passphrase override.
     pub key_passphrase_override: Option<SecretString>,
+    /// Authenticate through ssh-agent.
+    pub use_agent: bool,
+    /// Agent socket (Unix) or named pipe (Windows).
+    pub agent_socket: Option<String>,
     /// Replace a diverging host key in TOFU `known_hosts`.
     pub replace_host_key: bool,
     /// How the checked host was designated.
@@ -56,6 +61,21 @@ pub struct HealthCheckRequest {
     pub host_source: crate::json_wire::TargetSource,
 }
 
+impl HealthCheckRequest {
+    /// Moves the credential half of the request into an [`AuthOverrides`].
+    fn take_auth_overrides(&mut self) -> AuthOverrides {
+        AuthOverrides {
+            password: self.password_override.take(),
+            timeout: self.timeout_override,
+            key_path: self.key_override.take(),
+            key_passphrase: self.key_passphrase_override.take(),
+            use_agent: self.use_agent,
+            agent_socket: self.agent_socket.take(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Health-check SSH (single host or multi-host bounded fan-out).
 ///
 /// Workload: **I/O-bound** connect probe. One-shot auth parity (GAP-SSH-CLI-006)
@@ -65,42 +85,20 @@ pub struct HealthCheckRequest {
 /// # Errors
 /// Returns an error when a host cannot be resolved, a probe fails, or the result cannot be
 /// written to stdout.
-pub async fn run_health_check(req: HealthCheckRequest) -> Result<()> {
-    let HealthCheckRequest {
-        selection,
-        config_override,
-        format,
-        json_local,
-        password_override,
-        timeout_override,
-        key_override,
-        key_passphrase_override,
-        replace_host_key,
-        host_source,
-    } = req;
+pub async fn run_health_check(mut req: HealthCheckRequest) -> Result<()> {
+    let as_json = use_json(req.json_local, req.format);
     // M2: local --json or global format → JSON error envelope on failure.
-    if json_local || format == OutputFormat::Json {
+    if as_json {
         crate::output::set_json_errors(true);
     }
     if crate::signals::should_stop() {
-        return Err(anyhow::anyhow!(crate::constants::OPERATION_CANCELLED_MSG));
+        return Err(SshCliError::Cancelled.into());
     }
-    if selection.is_batch() {
-        return run_health_check_all(HealthCheckRequest {
-            selection,
-            config_override,
-            format,
-            json_local,
-            password_override,
-            timeout_override,
-            key_override,
-            key_passphrase_override,
-            replace_host_key,
-            host_source,
-        })
-        .await;
+    let overrides = req.take_auth_overrides();
+    if req.selection.is_batch() {
+        return run_health_check_all(req, overrides).await;
     }
-    let HostSelection::Single(resolved_name) = selection else {
+    let HostSelection::Single(resolved_name) = req.selection else {
         // G-SEC-08: fail closed instead of panic on invariant slip.
         return Err(SshCliError::InvalidArgument(
             "internal: expected single-host selection for non-batch health-check".into(),
@@ -108,34 +106,27 @@ pub async fn run_health_check(req: HealthCheckRequest) -> Result<()> {
         .into());
     };
     let resolved_key = resolved_name.as_str().to_owned();
-    let path = resolve_config_path(config_override.as_deref())?;
+    let path = resolve_config_path(req.config_override.as_deref())?;
     let mut file = load(&path)?;
     let mut vps = file
         .hosts
         .remove(&resolved_key)
         .ok_or_else(|| SshCliError::VpsNotFound(resolved_key.clone()))?;
+    // Published only after the lookup, so a `VpsNotFound` never claims a resolved host.
+    crate::json_wire::set_resolved_target(&crate::json_wire::ExecTarget::new(
+        resolved_key.as_str(),
+        req.host_source,
+    ));
 
-    // GAP-SSH-CLI-004: --timeout; GAP-SSH-CLI-006: key + passphrase.
-    // Ordem: password, sudo, su, timeout, key_path, key_passphrase.
-    apply_overrides(
-        &mut vps,
-        crate::vps::AuthOverrides {
-            password: password_override,
-            timeout: timeout_override,
-            key_path: key_override,
-            key_passphrase: key_passphrase_override,
-            ..Default::default()
-        },
-    );
-    // M1: honra --replace-host-key global (paridade exec/scp/tunnel).
-    let cfg = build_connection_config(&vps, Some(&path), replace_host_key);
+    apply_overrides(&mut vps, overrides);
     let start = std::time::Instant::now();
-    let client: Box<dyn SshClientTrait> = <SshClient as SshClientTrait>::connect(cfg).await?;
+    let client = connect_vps(&vps, &path, req.replace_host_key).await?;
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    client.disconnect().await?;
+    // The login already worked, so a clumsy goodbye does not undo the result.
+    let _ = client.disconnect().await;
 
-    if use_json(json_local, format) {
-        output::print_health_check_json(&resolved_key, latency_ms, host_source)?;
+    if as_json {
+        output::print_health_check_json(&resolved_key, latency_ms, req.host_source)?;
     } else {
         output::print_health_check(&resolved_key, latency_ms)?;
     }
@@ -147,23 +138,26 @@ pub(super) async fn collect_health_check_batch(
     selection: &HostSelection,
     config_override: Option<PathBuf>,
 ) -> Result<(Vec<HostHealthResult>, usize)> {
-    collect_health_check_batch_with_opts(selection, config_override, None, None, None, None, false)
-        .await
+    collect_health_check_batch_with_opts(
+        selection,
+        config_override,
+        AuthOverrides::default(),
+        false,
+    )
+    .await
 }
 
-/// Parallel health-check fan-out (I/O-bound, `map_bounded`); returns results + limit.
+/// Parallel health-check fan-out (I/O-bound, bounded); returns results + limit.
 async fn collect_health_check_batch_with_opts(
     selection: &HostSelection,
     config_override: Option<PathBuf>,
-    password_override: Option<SecretString>,
-    timeout_override: Option<crate::domain::TimeoutMs>,
-    key_override: Option<String>,
-    key_passphrase_override: Option<SecretString>,
+    overrides: AuthOverrides,
     replace_host_key: bool,
 ) -> Result<(Vec<HostHealthResult>, usize)> {
     let path = resolve_config_path(config_override.as_deref())?;
     let file = load(&path)?;
     let jobs = resolve_host_jobs(selection, &file)?;
+    let names: Vec<String> = jobs.iter().map(|(n, _)| n.clone()).collect();
     let limit = crate::concurrency::effective_limit();
     let path_c = path.clone();
 
@@ -173,108 +167,70 @@ async fn collect_health_check_batch_with_opts(
         "multi-host health-check fan-out"
     );
 
-    let pw = password_override;
-    let to = timeout_override;
-    let key = key_override;
-    let kp = key_passphrase_override;
-
-    let results = crate::concurrency::map_bounded(jobs, limit, move |(name, mut vps)| {
+    let work = move |(name, mut vps): (String, VpsRecord)| {
         let path_c = path_c.clone();
-        let pw = pw.clone();
-        let key = key.clone();
-        let kp = kp.clone();
+        let overrides = overrides.clone();
         async move {
             if crate::signals::should_stop() {
-                return HostHealthResult {
-                    name,
-                    ok: false,
-                    latency_ms: None,
-                    error: Some("operation cancelled by signal".into()),
-                };
+                return HostHealthResult::failed(name, None, &SshCliError::Cancelled);
             }
-            apply_overrides(
-                &mut vps,
-                crate::vps::AuthOverrides {
-                    password: pw,
-                    timeout: to,
-                    key_path: key,
-                    key_passphrase: kp,
-                    ..Default::default()
-                },
-            );
+            apply_overrides(&mut vps, overrides);
             let start = std::time::Instant::now();
-            let cfg = build_connection_config(&vps, Some(&path_c), replace_host_key);
-            match <SshClient as SshClientTrait>::connect(cfg).await {
+            let connected = connect_vps(&vps, &path_c, replace_host_key).await;
+            let latency_ms = Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
+            match connected {
                 Ok(client) => {
-                    let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let _ = client.disconnect().await;
                     HostHealthResult {
                         name,
                         ok: true,
-                        latency_ms: Some(latency_ms),
+                        latency_ms,
                         error: None,
+                        verdict: None,
                     }
                 }
-                Err(e) => HostHealthResult {
-                    name,
-                    ok: false,
-                    latency_ms: Some(
-                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    ),
-                    error: Some(e.to_string()),
-                },
+                Err(e) => HostHealthResult::failed(name, latency_ms, &e),
             }
         }
-    })
-    .await;
+    };
+    let results = crate::concurrency::map_bounded_with(jobs, limit, work, |h| !h.ok).await;
 
-    let mut host_results = Vec::with_capacity(results.len());
+    // One row per requested host: the fan-out returns nothing for a host it never admitted.
+    let mut host_results: Vec<HostHealthResult> = names
+        .into_iter()
+        .map(HostHealthResult::not_attempted)
+        .collect();
     for r in results {
+        let Some(slot) = host_results.get_mut(r.index) else {
+            continue;
+        };
         match r.outcome {
-            Ok(h) => host_results.push(h),
+            Ok(h) => *slot = h,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(e) => {
-                host_results.push(HostHealthResult {
-                    name: format!("task-{}", r.index),
-                    ok: false,
-                    latency_ms: None,
-                    error: Some(e.to_string()),
-                });
+            // Not a panic, so a second signal aborted the task.
+            Err(_) => {
+                let name = std::mem::take(&mut slot.name);
+                *slot = HostHealthResult::failed(name, None, &SshCliError::Cancelled);
             }
         }
     }
     Ok((host_results, limit))
 }
 
-/// Parallel health-check for `--all` / `--hosts` (I/O-bound, `map_bounded`).
-async fn run_health_check_all(req: HealthCheckRequest) -> Result<()> {
-    let HealthCheckRequest {
-        selection,
-        config_override,
-        format,
-        json_local,
-        password_override,
-        timeout_override,
-        key_override,
-        key_passphrase_override,
-        replace_host_key,
-        // Deliberately unused: the batch envelope already names every host per
-        // entry, and a fan-out can only have come from a selector.
-        host_source: _,
-    } = req;
+/// Parallel health-check for `--all` / `--hosts` (I/O-bound, bounded).
+///
+/// The batch envelope names every host per entry, so `host_source` is not used here.
+async fn run_health_check_all(req: HealthCheckRequest, overrides: AuthOverrides) -> Result<()> {
     let (host_results, limit) = collect_health_check_batch_with_opts(
-        &selection,
-        config_override,
-        password_override,
-        timeout_override,
-        key_override,
-        key_passphrase_override,
-        replace_host_key,
+        &req.selection,
+        req.config_override,
+        overrides,
+        req.replace_host_key,
     )
     .await?;
 
     let failures = host_results.iter().filter(|h| !h.ok).count();
-    let as_json = use_json(json_local, format);
+    let as_json = use_json(req.json_local, req.format);
     output::print_health_batch(&host_results, limit, as_json)?;
     finish_batch(failures, host_results.len(), "health-check")?;
     Ok(())
@@ -291,4 +247,38 @@ pub struct HostHealthResult {
     pub latency_ms: Option<u64>,
     /// Error text when not ok.
     pub error: Option<String>,
+    /// Code and repeatability of the failure; `None` when `ok`.
+    pub verdict: Option<HostVerdict>,
+}
+
+impl HostHealthResult {
+    /// Row of a host that failed: the only place that fills `error` and `verdict`.
+    fn failed(name: String, latency_ms: Option<u64>, err: &SshCliError) -> Self {
+        Self {
+            name,
+            ok: false,
+            latency_ms,
+            error: Some(crate::i18n::host_error_text(err)),
+            verdict: Some(HostVerdict::of(err)),
+        }
+    }
+
+    /// Row of a host the fan-out never started (`--fail-fast` or a signal).
+    ///
+    /// A signal outranks `--fail-fast`: whoever sent it does not want a repetition.
+    fn not_attempted(name: String) -> Self {
+        let verdict = if crate::signals::should_stop() {
+            HostVerdict::CANCELLED
+        } else {
+            HostVerdict::NOT_ATTEMPTED
+        };
+        Self {
+            error: Some(crate::i18n::host_phrase(
+                "not attempted (fan-out admission stopped)",
+                crate::i18n::Message::HostNotAttempted,
+            )),
+            verdict: Some(verdict),
+            ..Self::failed(name, None, &SshCliError::Cancelled)
+        }
+    }
 }

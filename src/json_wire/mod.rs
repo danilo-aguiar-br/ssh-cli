@@ -32,7 +32,10 @@ pub use emit::{
     print_json_line, print_json_line_stderr, strip_utf8_bom, write_json_line, ErrorEnvelope,
     SuccessEnvelope, UTF8_BOM,
 };
-pub use exec_target::{resolved_target, set_resolved_target, ExecTarget, TargetEcho, TargetSource};
+pub use exec_target::{
+    remote_may_still_run, remote_work_done, resolved_target, set_remote_may_still_run,
+    set_remote_work_done, set_resolved_target, ExecTarget, TargetEcho, TargetSource,
+};
 pub use execution::{
     ExecBatchJson, ExecHostJson, ExecutionJson, HealthBatchJson, HealthCheckJson, HealthHostJson,
     ScpBatchJson, ScpHostJson, ScpTransferJson, SftpBatchJson, SftpFsOpJson, SftpListEntryJson,

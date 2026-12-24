@@ -2,9 +2,10 @@
 #![forbid(unsafe_code)]
 //! rustls [`ClientConfig`] construction (library-safe: no `install_default`).
 
+use std::path::Path;
 use std::sync::Arc;
 
-use rustls::ClientConfig;
+use rustls::{ClientConfig, RootCertStore};
 
 use super::pem::{load_cert_chain, load_private_key};
 use super::provider::ensure_provider;
@@ -17,11 +18,29 @@ pub struct TlsClientOptions {
     pub client_cert: Option<std::path::PathBuf>,
     /// Client private key PEM path (mTLS).
     pub client_key: Option<std::path::PathBuf>,
-    /// Extra PEM roots to **append** to Mozilla webpki-roots (optional).
-    pub extra_root_pem: Option<std::path::PathBuf>,
+    /// PEM file of the only CAs to trust. `None` trusts the public ones of webpki-roots.
+    pub root_ca: Option<std::path::PathBuf>,
 }
 
-/// Builds an [`Arc<ClientConfig>`] with webpki-roots and optional mTLS.
+/// Reads the CAs of a PEM file, which may hold several.
+///
+/// # Errors
+/// [`SshCliError::FileNotFound`] when `path` does not exist, and
+/// [`SshCliError::InvalidArgument`] when it holds no certificate or one that is not valid.
+pub(super) fn load_root_store(path: &Path) -> SshCliResult<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for cert in load_cert_chain(path)? {
+        roots.add(cert).map_err(|e| {
+            SshCliError::InvalidArgument(format!("CA certificate {}: {e}", path.display()))
+        })?;
+    }
+    Ok(roots)
+}
+
+/// Builds an [`Arc<ClientConfig>`] with the trusted CAs and optional mTLS.
+///
+/// A private CA replaces the public ones: next to them, a wrong file would go unnoticed on
+/// a server with a public certificate, and any public CA could still vouch for the host.
 ///
 /// Uses the process default [`rustls::crypto::CryptoProvider`] (must be
 /// installed by the binary via [`super::install_default_provider`]). Falls back
@@ -32,17 +51,10 @@ pub struct TlsClientOptions {
 pub fn build_client_config(opts: &TlsClientOptions) -> SshCliResult<Arc<ClientConfig>> {
     ensure_provider()?;
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    if let Some(ref extra) = opts.extra_root_pem {
-        let extra_certs = load_cert_chain(extra)?;
-        for c in extra_certs {
-            roots
-                .add(c)
-                .map_err(|e| SshCliError::tls_msg(format!("add extra root: {e}")))?;
-        }
-    }
+    let roots = match &opts.root_ca {
+        Some(path) => load_root_store(path)?,
+        None => webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect(),
+    };
 
     let builder = ClientConfig::builder().with_root_certificates(roots);
 
@@ -50,9 +62,13 @@ pub fn build_client_config(opts: &TlsClientOptions) -> SshCliResult<Arc<ClientCo
         (Some(cert), Some(key)) => {
             let chain = load_cert_chain(cert)?;
             let key_der = load_private_key(key)?;
-            builder
-                .with_client_auth_cert(chain, key_der)
-                .map_err(|e| SshCliError::tls_msg(format!("mTLS client auth cert: {e}")))?
+            builder.with_client_auth_cert(chain, key_der).map_err(|e| {
+                SshCliError::InvalidArgument(format!(
+                    "mTLS client certificate {} with key {}: {e}",
+                    cert.display(),
+                    key.display()
+                ))
+            })?
         }
         (None, None) => builder.with_no_client_auth(),
         _ => {

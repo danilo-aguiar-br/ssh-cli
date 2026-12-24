@@ -55,7 +55,7 @@ pub enum VpsAction {
         /// Authenticate via SSH agent (mutually exclusive with --password / --key).
         #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["password", "password_stdin", "key"])]
         use_agent: bool,
-        /// Optional SSH agent socket path (defaults to platform agent when omitted).
+        /// SSH agent socket path; required on Unix to connect with the agent, while Windows has a default pipe.
         #[arg(long, value_name = "PATH", value_hint = ValueHint::AnyPath)]
         agent_socket: Option<PathBuf>,
         /// Timeout in milliseconds (default [`crate::vps::model::DEFAULT_TIMEOUT_MS`]).
@@ -110,6 +110,10 @@ pub enum VpsAction {
         /// mTLS client private key PEM path.
         #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
         tls_client_key: Option<PathBuf>,
+        /// PEM file of the CA that signed the server certificate. Replaces the public CAs
+        /// for this host.
+        #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+        tls_ca: Option<PathBuf>,
         /// Runs health-check after add.
         #[arg(long)]
         check: bool,
@@ -270,7 +274,7 @@ pub enum VpsAction {
         /// Enable SSH-over-TLS for this host.
         #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_tls")]
         tls: bool,
-        /// Disable SSH-over-TLS for this host.
+        /// Disable SSH-over-TLS for this host and remove its SNI, client certificate, key and CA.
         #[arg(long, action = ArgAction::SetTrue, conflicts_with = "tls")]
         no_tls: bool,
         /// TLS SNI / cert name.
@@ -282,6 +286,10 @@ pub enum VpsAction {
         /// mTLS client private key PEM path.
         #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
         tls_client_key: Option<PathBuf>,
+        /// PEM file of the CA that signed the server certificate. Replaces the public CAs
+        /// for this host.
+        #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+        tls_ca: Option<PathBuf>,
         /// Host tags for fleet selection; appended with dedupe, preserving order.
         #[arg(long = "tag", value_name = "TAG", action = ArgAction::Append)]
         tags: Vec<String>,
@@ -341,6 +349,9 @@ pub enum VpsAction {
             conflicts_with = "tls_client_key"
         )]
         no_tls_client_key: bool,
+        /// Removes the CA file, going back to the public CAs.
+        #[arg(long = "no-tls-ca", action = ArgAction::SetTrue, conflicts_with = "tls_ca")]
+        no_tls_ca: bool,
     },
 
     /// Shows VPS details (passwords masked).
@@ -367,7 +378,7 @@ pub enum VpsAction {
         /// Default scope is every registered host; use `--hosts` for a subset.
         #[arg(long, action = ArgAction::SetTrue)]
         probe_ssh: bool,
-        /// Comma-separated host subset for `--probe-ssh` only (ignored without probe).
+        /// Comma-separated host subset for `--probe-ssh` (exits 64 without it).
         #[arg(long, value_name = "LIST")]
         hosts: Option<String>,
     },

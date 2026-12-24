@@ -3,9 +3,12 @@
 #![forbid(unsafe_code)]
 //! Agent-facing remediation text for the JSON error envelope.
 
+use super::tls_refusal::refusal_advice;
 use super::{RetryKind, SshCliError, UnavailableService};
 use crate::constants::{
-    SUGGESTION_UNAVAILABLE_CONFIG_LOCK, SUGGESTION_UNAVAILABLE_KEYRING, SUGGESTION_VPS_NOT_FOUND,
+    SUGGESTION_EXIT_STATUS_MISSING, SUGGESTION_IO_PERMANENT, SUGGESTION_PARTIAL_FAILURE,
+    SUGGESTION_REMOTE_REFUSED, SUGGESTION_UNAVAILABLE_CONFIG_LOCK, SUGGESTION_UNAVAILABLE_KEYRING,
+    SUGGESTION_VPS_NOT_FOUND,
 };
 
 impl SshCliError {
@@ -28,6 +31,39 @@ impl SshCliError {
             // X11: a repeated `vps rename A B` after a success lands here, and the
             // generic "do not retry unchanged" hid that the first call had worked.
             Self::VpsNotFound(_) => return Some(SUGGESTION_VPS_NOT_FOUND),
+            Self::Io(_) if self.is_permanent() => return Some(SUGGESTION_IO_PERMANENT),
+            Self::Tls { source, .. } if self.is_permanent() => {
+                let advice = source
+                    .as_ref()
+                    .and_then(|cause| refusal_advice(cause.as_ref()));
+                return advice.or(Some(
+                    "TLS was refused; check the server certificate, --tls-sni and the client \
+                     identity; do not retry unchanged",
+                ));
+            }
+            // A server may refuse by closing the connection, without a TLS alert, and that
+            // looks the same as a network failure.
+            Self::Tls { .. } => {
+                return Some(
+                    "retry at most twice with exponential full-jitter backoff (exit 74); if the \
+                     connection closes in every TLS handshake, the server may require a client \
+                     certificate (mTLS) or another TLS version",
+                );
+            }
+            // With TLS 1.3 a missing client certificate shows up here, once SSH reads.
+            Self::ConnectionFailed(_) => {
+                return Some(
+                    "check the host and the port; if the server expects TLS there, run `vps edit \
+                     NAME --tls`, with --tls-client-cert and --tls-client-key if it requires \
+                     mTLS; otherwise retry at most twice with exponential full-jitter backoff \
+                     (exit 74)",
+                );
+            }
+            // The advice belongs to what cut the upload, not to the warning around it.
+            Self::UploadUnfinished(cause) => return cause.suggestion(),
+            Self::RemoteRefused(_) => return Some(SUGGESTION_REMOTE_REFUSED),
+            Self::ExitStatusMissing => return Some(SUGGESTION_EXIT_STATUS_MISSING),
+            Self::PartialFailure { .. } => return Some(SUGGESTION_PARTIAL_FAILURE),
             Self::Software { .. } => {
                 return Some(
                     "internal failure with no user-fixable input; report it — retrying \

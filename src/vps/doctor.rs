@@ -57,7 +57,7 @@ pub(super) fn collect_doctor_local(config_override: Option<&Path>) -> Result<ser
         .map(|name| crate::output::sanitize::escape_untrusted(name).into_owned())
         .collect();
 
-    let seg = crate::secrets::secrets_status()?;
+    let (seg, at_rest) = super::secrets_cmd::describe_secrets(&path)?;
     let runtime = crate::platform::detect_runtime();
     // Soft guard: warn when config path would break on Windows MAX_PATH (or is
     // already over limit on this host). Non-fatal — doctor must still report.
@@ -81,7 +81,7 @@ pub(super) fn collect_doctor_local(config_override: Option<&Path>) -> Result<ser
         // to answer the one question that decides where an ambient-target command
         // would land. `null` means no marker is set.
         "active_vps": crate::vps::read_active_vps(config_override)?,
-        "secrets_at_rest": if seg.encryption_active { "encrypted" } else { "plaintext" },
+        "secrets_at_rest": at_rest,
         "secrets_key_source": seg.source.as_str(),
         "secrets_key_file": seg.key_file_path.display().to_string(),
         "secrets_plaintext_opt_out": seg.plaintext_opt_out,
@@ -143,6 +143,8 @@ pub(super) async fn run_doctor_with_optional_probe(
                         "status": if h.ok { "ok" } else { "error" },
                         "latency_ms": h.latency_ms,
                         "error": h.error,
+                        "error_code": h.verdict.map(|v| v.error_code),
+                        "retryable": h.verdict.map(|v| v.retryable),
                     })).collect::<Vec<_>>(),
                 })
             }

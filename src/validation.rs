@@ -147,7 +147,52 @@ pub fn validate_tags(tags: &[String]) -> Result<(), validator::ValidationError> 
     Ok(())
 }
 
+/// Where a parser stopped, as 1-based line and column.
+fn position_label((line, column): (usize, usize)) -> String {
+    format!(" at line {line}, column {column}")
+}
+
+/// 1-based line and column, in characters, of byte `offset` of `text`.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text.as_bytes()[..offset.min(text.len())];
+    let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+    let column = before
+        .rsplit(|b| *b == b'\n')
+        .next()
+        .map_or(0, |start| String::from_utf8_lossy(start).chars().count())
+        + 1;
+    (line, column)
+}
+
+/// Reason of a parse failure without anything read from the file.
+///
+/// serde quotes the value it refused, and that value may be a password in the wrong
+/// field. What was expected is text of this program, so only that part is kept.
+fn content_free_reason(message: &str) -> String {
+    if ["invalid type: ", "invalid value: ", "invalid length "]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
+        return match message.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("wrong type or value, expected {expected}"),
+            None => "wrong type or value".to_string(),
+        };
+    }
+    // Both quote a word of the file. The field path already says which one.
+    if message.starts_with("unknown field ") || message.starts_with("unexpected keys ") {
+        return "unknown field".to_string();
+    }
+    if message.starts_with("unknown variant ") {
+        return "value is not one of the accepted ones".to_string();
+    }
+    // The parsers and `DomainError` use fixed texts from here on.
+    message.trim_end().to_string()
+}
+
 /// Deserialize TOML with path-aware errors (G-SERDE-08).
+///
+/// The message carries the position, the field and the reason, and never a piece of the
+/// file: the line that fails may be the one that holds a password.
 ///
 /// # Errors
 /// Returns `SshCliError::Config` when the text is not valid TOML or a field does not match
@@ -158,26 +203,44 @@ pub fn from_toml_str<'de, T: serde::Deserialize<'de>>(s: &'de str) -> SshCliResu
     // path to report, so they are mapped without one rather than blamed on a field.
     let de = toml::Deserializer::parse(s).map_err(|e| {
         tracing::warn!(error_class = "parse", "TOML parse failed before field walk");
-        SshCliError::Config(format!("TOML: {e}"))
+        SshCliError::Config(toml_failure(s, &e, None))
     })?;
     serde_path_to_error::deserialize(de).map_err(|e| {
-        tracing::warn!(
+        // Not a warning: the first reading of a sealed registry fails here on purpose,
+        // before its key is looked up.
+        tracing::debug!(
             error_class = "parse",
             path = %e.path(),
             "TOML deserialize failed"
         );
-        // serde flattens a typed key-resolution failure (a secret blob that needs the
-        // primary key) into text. Asking the resolver again recovers its real class
-        // (usage, exit 64) instead of blaming the TOML (exit 65); a plain field mismatch
-        // resolves the key fine and keeps the path-aware message.
-        match crate::secrets::load_primary_key() {
-            Err(typed) => typed,
-            Ok(_) => SshCliError::Config(format!("TOML at `{}`: {}", e.path(), e.inner())),
-        }
+        let field = e.path().to_string();
+        SshCliError::Config(toml_failure(s, e.inner(), Some(&field)))
     })
 }
 
+fn toml_failure(text: &str, error: &toml::de::Error, field: Option<&str>) -> String {
+    let position = error
+        .span()
+        .map(|span| line_and_column(text, span.start))
+        .map(position_label)
+        .unwrap_or_default();
+    failure_text("TOML", &position, field, error.message())
+}
+
+fn failure_text(language: &str, position: &str, field: Option<&str>, message: &str) -> String {
+    let reason = content_free_reason(message);
+    match field {
+        Some(field) => {
+            let field = crate::output::sanitize::escape_untrusted(field);
+            format!("{language}{position}, field `{field}`: {reason}")
+        }
+        None => format!("{language}{position}: {reason}"),
+    }
+}
+
 /// Deserialize JSON with path-aware errors (G-SERDE-08).
+///
+/// Like [`from_toml_str`], the message never carries a piece of the file.
 ///
 /// # Errors
 /// Returns `SshCliError::InvalidArgument` naming the JSON path of the offending field.
@@ -189,7 +252,15 @@ pub fn from_json_str<'de, T: serde::Deserialize<'de>>(s: &'de str) -> SshCliResu
             path = %e.path(),
             "JSON deserialize failed"
         );
-        SshCliError::InvalidArgument(format!("JSON at `{}`: {}", e.path(), e.inner()))
+        let inner = e.inner();
+        let text = inner.to_string();
+        // The crate appends the position to the text, and this message has its own.
+        let (message, position) = match (inner.line(), text.rfind(" at line ")) {
+            (line, Some(end)) if line > 0 => (&text[..end], position_label((line, inner.column()))),
+            _ => (text.as_str(), String::new()),
+        };
+        let field = e.path().to_string();
+        SshCliError::InvalidArgument(failure_text("JSON", &position, Some(&field), message))
     })
 }
 

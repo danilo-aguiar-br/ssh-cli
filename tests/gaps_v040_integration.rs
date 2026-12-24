@@ -261,7 +261,8 @@ fn gap_scp_022_partial_suffix_na_fonte() {
     let src = std::fs::read_to_string(root().join("src/ssh/client_real.rs")).unwrap()
         + &std::fs::read_to_string(root().join("src/ssh/client_real_scp.rs")).unwrap()
         + &std::fs::read_to_string(root().join("src/ssh/client_real_core.rs")).unwrap()
-        + &std::fs::read_to_string(root().join("src/ssh/scp_wire.rs")).unwrap();
+        + &std::fs::read_to_string(root().join("src/ssh/scp_wire.rs")).unwrap()
+        + &std::fs::read_to_string(root().join("src/ssh/partial_file.rs")).unwrap();
     assert!(
         src.contains("ssh-cli.partial") || src.contains("SCP_PARTIAL_SUFFIX"),
         "download must use partial file path for atomic write"

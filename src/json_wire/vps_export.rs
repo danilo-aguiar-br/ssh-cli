@@ -58,6 +58,9 @@ pub struct MaskedVpsJson {
     /// mTLS client key path (path only; never key material).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_key: Option<String>,
+    /// Path of the PEM with the only trusted CAs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca: Option<String>,
     /// Authenticate through the SSH agent (`list`/`show` must not hide auth).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_agent: bool,
@@ -104,6 +107,7 @@ impl From<&VpsRecord> for MaskedVpsJson {
             tls_sni: r.tls_sni.clone(),
             tls_client_cert: r.tls_client_cert.clone(),
             tls_client_key: r.tls_client_key.clone(),
+            tls_ca: r.tls_ca.clone(),
             use_agent: r.use_agent,
             agent_socket: r.agent_socket.clone(),
         }
@@ -161,6 +165,9 @@ pub struct ExportHostJson {
     /// mTLS key path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_key: Option<String>,
+    /// Path of the PEM with the only trusted CAs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca: Option<String>,
     /// Authenticate through the SSH agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_agent: bool,
@@ -179,6 +186,7 @@ impl ExportHostJson {
         let tls_sni = r.tls_sni.clone();
         let tls_client_cert = r.tls_client_cert.clone();
         let tls_client_key = r.tls_client_key.clone();
+        let tls_ca = r.tls_ca.clone();
         let use_agent = r.use_agent;
         let agent_socket = r.agent_socket.clone();
         if include_secrets {
@@ -212,6 +220,7 @@ impl ExportHostJson {
                 tls_sni,
                 tls_client_cert,
                 tls_client_key,
+                tls_ca,
                 use_agent,
                 agent_socket,
             }
@@ -258,6 +267,7 @@ impl ExportHostJson {
                 tls_sni,
                 tls_client_cert,
                 tls_client_key,
+                tls_ca,
                 use_agent,
                 agent_socket,
             }

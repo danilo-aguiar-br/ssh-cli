@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danilo-aguiar-br/ssh-cli/docs/schemas/vps-list.schema.json",
   "title": "vps list JSON",
-  "description": "Payload of `ssh-cli vps list --json`: an array whose items are either the full record published by vps-show.schema.json or, when `--select` was passed, a reduced record that keeps only the projected top-level keys. Both shapes are stated with `anyOf` instead of one loose object, so a reduced run cannot also drop the keys the full shape requires. The reduction report of a bare array goes to stderr as `{\"event\":\"agent-shape\"}` and never becomes an item field, which is why the reduced shape carries no `agent_shape`. Carries no `event` discriminator.",
+  "description": "Payload of `ssh-cli vps list --json`: an array whose items are either the full record published by vps-show.schema.json or, when `--select` was passed, a reduced record that keeps only the projected top-level keys. Both shapes are stated with `anyOf` instead of one loose object, so a reduced run cannot also drop the keys the full shape requires. The reduction report of a bare array goes to stderr as `{\"event\":\"agent-shape\"}` and never becomes an item field, which is why the reduced shape carries no `agent_shape`. With `--count-only` the output is the object `{\"count\":N}`, which this schema does not describe. Carries no `event` discriminator.",
   "type": "array",
   "items": {
     "anyOf": [
@@ -28,6 +28,9 @@
           },
           "tls_client_key": {
             "$ref": "vps-show.schema.json#/properties/tls_client_key"
+          },
+          "tls_ca": {
+            "$ref": "vps-show.schema.json#/properties/tls_ca"
           },
           "use_agent": {
             "$ref": "vps-show.schema.json#/properties/use_agent"

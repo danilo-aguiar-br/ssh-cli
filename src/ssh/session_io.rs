@@ -34,29 +34,89 @@ pub fn truncate_utf8(content: &str, max_chars: usize) -> (String, bool) {
 /// Decode captured bytes as UTF-8 and apply the codepoint cap, **reusing** the
 /// `Vec` allocation on the valid-UTF-8 happy path (one heap buffer total).
 ///
+/// Returns `(text, was_truncated, raw)`. `raw` is `Some` only when the delivered
+/// excerpt contains bytes that are not UTF-8, and then holds exactly the bytes of
+/// that excerpt; `text` shows them as U+FFFD.
+///
+/// `byte_capped` says the capture itself stopped at its byte limit. A character
+/// split by that limit is dropped instead of being reported as invalid.
+///
 /// Latency rule: avoid `from_utf8_lossy` + `to_string` double-copy after every exec.
-/// Invalid UTF-8 falls back to lossy replacement (same contract as before).
 #[must_use]
-pub(crate) fn take_utf8_capped(bytes: Vec<u8>, max_chars: usize) -> (String, bool) {
-    let s = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    };
+pub(crate) fn take_utf8_capped(
+    bytes: Vec<u8>,
+    max_chars: usize,
+    byte_capped: bool,
+) -> (String, bool, Option<Vec<u8>>) {
     if max_chars == 0 {
-        return (String::new(), !s.is_empty());
+        return (String::new(), !bytes.is_empty(), None);
     }
-    // Fast path: byte len ≤ max_chars ⇒ codepoint count ≤ max_chars.
-    if s.len() <= max_chars {
-        return (s, false);
+    let mut bytes = match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            // Fast path: byte len ≤ max_chars ⇒ codepoint count ≤ max_chars.
+            let cut = if text.len() <= max_chars {
+                None
+            } else {
+                text.char_indices().nth(max_chars).map(|(idx, _)| idx)
+            };
+            if let Some(idx) = cut {
+                text.truncate(idx);
+            }
+            return (text, cut.is_some(), None);
+        }
+        Err(e) => e.into_bytes(),
+    };
+    if byte_capped {
+        drop_split_tail(&mut bytes);
     }
-    match s.char_indices().nth(max_chars) {
-        None => (s, false),
-        Some((idx, _)) => {
-            let mut owned = s;
-            owned.truncate(idx);
-            (owned, true)
+    let excerpt_len = lossy_excerpt_len(&bytes, max_chars);
+    let truncated = excerpt_len < bytes.len();
+    bytes.truncate(excerpt_len);
+    // The invalid bytes may all sit past the excerpt, which is then plain text.
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, truncated, None),
+        Err(e) => {
+            let raw = e.into_bytes();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            (text, truncated, Some(raw))
         }
     }
+}
+
+/// Removes an incomplete character from the end of `bytes`, if there is one.
+fn drop_split_tail(bytes: &mut Vec<u8>) {
+    let tail_len = bytes
+        .utf8_chunks()
+        .last()
+        .map(|chunk| chunk.invalid())
+        // No error length means "valid so far, but the input ended".
+        .filter(|tail| std::str::from_utf8(tail).is_err_and(|e| e.error_len().is_none()))
+        .map_or(0, <[u8]>::len);
+    bytes.truncate(bytes.len() - tail_len);
+}
+
+/// Bytes covered by the first `max_chars` characters of the lossy decoding.
+///
+/// Each invalid run counts as one character, because it decodes to one U+FFFD.
+fn lossy_excerpt_len(bytes: &[u8], max_chars: usize) -> usize {
+    let mut left = max_chars;
+    let mut len = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        if let Some((idx, _)) = valid.char_indices().nth(left) {
+            return len + idx;
+        }
+        left -= valid.chars().count();
+        len += valid.len();
+        if !chunk.invalid().is_empty() {
+            if left == 0 {
+                return len;
+            }
+            left -= 1;
+            len += chunk.invalid().len();
+        }
+    }
+    len
 }
 
 #[cfg(test)]
@@ -109,7 +169,7 @@ mod tests {
     #[test]
     fn take_utf8_capped_reuses_valid_utf8_without_truncate() {
         let bytes = b"hello agent".to_vec();
-        let (s, t) = take_utf8_capped(bytes, 100);
+        let (s, t, _) = take_utf8_capped(bytes, 100, false);
         assert_eq!(s, "hello agent");
         assert!(!t);
     }
@@ -117,12 +177,12 @@ mod tests {
     #[test]
     fn take_utf8_capped_truncates_and_replaces_invalid() {
         let mut bytes = b"abcdef".to_vec();
-        let (s, t) = take_utf8_capped(bytes.clone(), 3);
+        let (s, t, _) = take_utf8_capped(bytes.clone(), 3, false);
         assert_eq!(s, "abc");
         assert!(t);
         // Invalid UTF-8: 0xFF is replaced lossily, still returns owned String.
         bytes = vec![0xFF, b'a', b'b'];
-        let (s, t) = take_utf8_capped(bytes, 10);
+        let (s, t, _) = take_utf8_capped(bytes, 10, false);
         assert!(!s.is_empty());
         assert!(!t);
         assert!(s.contains('a'));

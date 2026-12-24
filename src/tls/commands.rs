@@ -2,14 +2,33 @@
 #![forbid(unsafe_code)]
 //! CLI handlers for `ssh-cli tls …` (feature `tls`).
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use super::acme_order::POLL_TIMEOUT_MS;
 use crate::cli::{OutputFormat, TlsAcmeAccountAction, TlsAcmeAction, TlsAction, TlsMtlsAction};
-use crate::errors::SshCliError;
+use crate::domain::TimeoutMs;
+use crate::errors::{SshCliError, SshCliResult};
+use crate::net::under_timeout;
 use crate::output;
+use crate::vps::model::DEFAULT_TIMEOUT_MS;
 use anyhow::Result;
 
-/// Dispatches `tls` subcommands.
+/// Time for an ACME command without `--timeout`: the 60 s that the CLI gives to any
+/// operation, plus the two 30 s waits for the CA, which makes 120 s.
+const ACME_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_MS + 2 * POLL_TIMEOUT_MS;
+
+/// Runs an ACME request until it ends, the time is over or a stop signal arrives.
+async fn bounded<T>(limit_ms: u64, work: impl Future<Output = SshCliResult<T>>) -> SshCliResult<T> {
+    under_timeout(limit_ms, work).await.map_err(|e| match e {
+        // There is no SSH here.
+        SshCliError::SshTimeout(ms) => SshCliError::Timeout(ms),
+        other => other,
+    })
+}
+
+/// Dispatches `tls` subcommands. `timeout` limits the ones that talk to an ACME server.
 ///
 /// # Errors
 /// Returns an error when the selected `tls` action fails or its result cannot be written to
@@ -19,9 +38,11 @@ pub async fn run_tls_command(
     config_override: Option<PathBuf>,
     format: OutputFormat,
     json_flag: bool,
+    timeout: Option<TimeoutMs>,
 ) -> Result<()> {
     let json = format == OutputFormat::Json || json_flag;
     let cfg = config_override.as_deref();
+    let limit_ms = timeout.map_or(ACME_TIMEOUT_MS, TimeoutMs::get);
 
     match action {
         TlsAction::Provider => {
@@ -118,9 +139,9 @@ pub async fn run_tls_command(
                     force,
                 } => {
                     let dir = super::AcmeDirectory::from_staging_flag(staging);
-                    let st = super::create_account(cfg, dir, &contact, force).await?;
-                    let payload = serde_json::to_value(&st)
-                        .map_err(|e| SshCliError::tls_msg(format!("json: {e}")))?;
+                    let created = super::create_account(cfg, dir, &contact, force);
+                    let st = bounded(limit_ms, created).await?;
+                    let payload = serde_json::to_value(&st).map_err(SshCliError::Json)?;
                     output::emit_success(
                         "tls-acme-account-create",
                         payload,
@@ -130,8 +151,7 @@ pub async fn run_tls_command(
                 }
                 TlsAcmeAccountAction::Show => {
                     let st = super::load_account_status(cfg)?;
-                    let payload = serde_json::to_value(&st)
-                        .map_err(|e| SshCliError::tls_msg(format!("json: {e}")))?;
+                    let payload = serde_json::to_value(&st).map_err(SshCliError::Json)?;
                     let msg = if st.present {
                         format!("ACME account present at {}", st.path)
                     } else {
@@ -153,19 +173,26 @@ pub async fn run_tls_command(
                     .into());
                 }
                 let dir = super::AcmeDirectory::from_staging_flag(staging);
-                let pending = super::acme_issue_print_challenge(cfg, &domain, dir).await?;
-                let payload = serde_json::to_value(&pending)
-                    .map_err(|e| SshCliError::tls_msg(format!("json: {e}")))?;
-                let msg = format!(
-                    "set DNS TXT {} = {} then run: ssh-cli tls acme complete --domain {}",
-                    pending.dns_name, pending.dns_value, pending.domain
-                );
+                let issued = super::acme_issue_print_challenge(cfg, &domain, dir);
+                let pending = bounded(limit_ms, issued).await?;
+                let next = format!("ssh-cli tls acme complete --domain {}", pending.domain);
+                let msg = if pending.dns_value.is_empty() {
+                    format!("the CA asks for no DNS challenge; run: {next}")
+                } else {
+                    format!(
+                        "set DNS TXT {} = {} then run: {next}",
+                        pending.dns_name, pending.dns_value
+                    )
+                };
+                let mut payload = serde_json::to_value(&pending).map_err(SshCliError::Json)?;
+                payload["next_command"] = next.into();
                 output::emit_success("tls-acme-challenge", payload, &msg, json)?;
             }
             TlsAcmeAction::Complete { domain } => {
-                let st = super::acme_complete(cfg, &domain).await?;
-                let payload = serde_json::to_value(&st)
-                    .map_err(|e| SshCliError::tls_msg(format!("json: {e}")))?;
+                let deadline = Instant::now() + Duration::from_millis(limit_ms);
+                let completed = super::acme_complete(cfg, &domain, deadline);
+                let st = bounded(limit_ms, completed).await?;
+                let payload = serde_json::to_value(&st).map_err(SshCliError::Json)?;
                 output::emit_success(
                     "tls-acme-complete",
                     payload,

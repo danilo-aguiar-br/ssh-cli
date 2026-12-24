@@ -301,8 +301,9 @@ fn gap_rel_007_build_rs_precedence() {
         ".commit_hash version must be semver MAJOR.MINOR.PATCH (got {file_version:?})"
     );
 
-    // Behavior: without a checkout, the file is trusted only when it names this release.
-    // A stale file must surface as `unknown`, never as a confidently wrong hash.
+    // Behavior: without a checkout, the plain hash is shown only when the file names this
+    // release. A file recorded for another version must surface as `<hash>-dirty`, which is
+    // true about the base commit, never as a confidently wrong clean hash.
     // Skipped when the build env injected a hash, which outranks both git and the file.
     let env_injected = std::env::var("SSH_CLI_COMMIT_HASH").is_ok_and(|v| !v.trim().is_empty());
     if !root().join(".git").exists() && !env_injected {
@@ -316,9 +317,9 @@ fn gap_rel_007_build_rs_precedence() {
             );
         } else {
             assert!(
-                version_out.contains("unknown") && !version_out.contains(file_hash),
-                "stale .commit_hash ({file_version}) must yield `unknown`, not its hash \
-                 (got {version_out:?})"
+                version_out.contains(&format!("({file_hash}-dirty)")),
+                "stale .commit_hash ({file_version}) must yield `{file_hash}-dirty`, never \
+                 the clean hash (got {version_out:?})"
             );
         }
     }

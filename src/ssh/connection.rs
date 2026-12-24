@@ -7,9 +7,10 @@
 //!
 //! - **Public key file** (`key_path`) is preferred when present.
 //! - **ssh-agent** when `use_agent` is true (socket from CLI/XDG — never env-as-store).
-//! - **Password** is an opt-in fallback: a non-empty `password` `SecretString` in the
-//!   XDG inventory (or CLI override) enables password auth after key/agent failure.
-//!   An empty password does **not** enable password auth.
+//! - **Password** is an opt-in fallback: a non-empty `password` `SecretString` enables
+//!   password auth after key/agent failure. An empty password does **not** enable it.
+//! - A method given on the command line replaces the stored ones, so a stored password
+//!   is never sent when the caller chose a key or an agent.
 
 use crate::domain::{secret_nonempty, KeyPath, SshHost, SshPort, SshUser, TimeoutMs};
 use crate::errors::{SshCliError, SshCliResult};

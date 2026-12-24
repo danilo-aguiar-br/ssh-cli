@@ -7,9 +7,11 @@
 use super::sanitize::escape_untrusted;
 use super::{is_quiet, report_json_serialize_error};
 use crate::domain::BatchRunId;
+#[cfg(feature = "ssh-real")]
+use crate::i18n::{t, Message};
 use crate::json_wire::{
-    self, ExecBatchJson, ExecHostJson, HealthBatchJson, HealthHostJson, ScpBatchJson, ScpHostJson,
-    ScpTransferJson, TunnelCloseReason, TunnelClosedJson, TunnelListeningJson,
+    self, HealthBatchJson, HealthHostJson, ScpBatchJson, ScpHostJson, ScpTransferJson,
+    TunnelCloseReason, TunnelClosedJson, TunnelListeningJson,
 };
 #[cfg(feature = "ssh-real")]
 use crate::json_wire::{
@@ -21,7 +23,7 @@ use crate::json_wire::{
 use crate::sftp::batch::HostSftpResult;
 #[cfg(feature = "ssh-real")]
 use crate::ssh::sftp_types::{SftpListEntry, SftpStat};
-use crate::vps::{HostExecResult, HostHealthResult};
+use crate::vps::HostHealthResult;
 use std::io::{self, Write};
 
 /// One failed-host line; name and message are escaped (both can be remote-controlled).
@@ -50,15 +52,7 @@ pub fn print_health_batch(
             event: "health-check-batch".into(),
             batch_run_id,
             max_concurrency: u32::try_from(max_concurrency).unwrap_or(u32::MAX),
-            results: results
-                .iter()
-                .map(|h| HealthHostJson {
-                    name: h.name.clone(),
-                    status: if h.ok { "ok".into() } else { "error".into() },
-                    latency_ms: h.latency_ms,
-                    error: h.error.clone(),
-                })
-                .collect(),
+            results: results.iter().map(HealthHostJson::from).collect(),
         };
         return match json_wire::print_json_line(&v) {
             Ok(()) => Ok(()),
@@ -91,75 +85,6 @@ pub fn print_health_batch(
     out.flush()
 }
 
-/// Prints multi-host exec results (text or single-root JSON batch).
-///
-/// # Errors
-/// Serialization or stdout I/O.
-pub fn print_exec_batch(
-    results: &[HostExecResult],
-    max_concurrency: usize,
-    json: bool,
-) -> io::Result<()> {
-    if json {
-        let batch_run_id = BatchRunId::new().to_string_canonical();
-        let v = ExecBatchJson {
-            event: "exec-batch".into(),
-            batch_run_id,
-            max_concurrency: u32::try_from(max_concurrency).unwrap_or(u32::MAX),
-            results: results
-                .iter()
-                .map(|h| ExecHostJson {
-                    name: h.name.clone(),
-                    ok: h.ok,
-                    exit_code: h.exit_code,
-                    stdout: h.stdout.clone(),
-                    stderr: h.stderr.clone(),
-                    duration_ms: h.duration_ms,
-                    error: h.error.clone(),
-                })
-                .collect(),
-        };
-        return match json_wire::print_json_line(&v) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                report_json_serialize_error(&e);
-                Err(e)
-            }
-        };
-    }
-    if is_quiet() {
-        return Ok(());
-    }
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
-    writeln!(
-        out,
-        "exec --all (max_concurrency={max_concurrency}, hosts={})",
-        results.len()
-    )?;
-    for h in results {
-        let status = if h.ok { "ok" } else { "ERR" };
-        writeln!(
-            out,
-            "  {status}  {}  exit={:?}  {}ms",
-            escape_untrusted(&h.name),
-            h.exit_code,
-            h.duration_ms
-        )?;
-        if !h.stdout.is_empty() {
-            for line in h.stdout.lines() {
-                writeln!(out, "    | {line}")?;
-            }
-        }
-        if !h.stderr.is_empty() {
-            for line in h.stderr.lines() {
-                writeln!(out, "    ! {line}")?;
-            }
-        }
-    }
-    out.flush()
-}
-
 /// Prints multi-host SCP batch results.
 ///
 /// # Errors
@@ -185,17 +110,7 @@ pub fn print_scp_batch(
             batch_run_id,
             direction: direction.into(),
             max_concurrency: u32::try_from(max_concurrency).unwrap_or(u32::MAX),
-            results: results
-                .iter()
-                .map(|h| ScpHostJson {
-                    name: h.name.clone(),
-                    ok: h.ok,
-                    bytes: h.bytes,
-                    duration_ms: h.duration_ms,
-                    local: h.local.clone(),
-                    error: h.error.clone(),
-                })
-                .collect(),
+            results: results.iter().map(ScpHostJson::from).collect(),
         };
         return match json_wire::print_json_line(&v) {
             Ok(()) => Ok(()),
@@ -281,8 +196,7 @@ pub fn print_sftp_transfer_json(
     target: &json_wire::ExecTarget,
     local: &str,
     remote: &str,
-    bytes: u64,
-    duration_ms: u64,
+    result: &crate::ssh::client::TransferResult,
     recursive: bool,
 ) -> io::Result<()> {
     let v = SftpTransferJson {
@@ -293,9 +207,10 @@ pub fn print_sftp_transfer_json(
         vps: target.host.clone(),
         local: local.to_string(),
         remote: remote.to_string(),
-        bytes,
-        duration_ms,
+        bytes: result.bytes_transferred,
+        duration_ms: result.duration_ms,
         recursive,
+        skipped: result.skipped,
     };
     match json_wire::print_json_line(&v) {
         Ok(()) => Ok(()),
@@ -429,6 +344,9 @@ pub fn print_sftp_batch(
                     duration_ms: h.duration_ms,
                     local: h.local.clone(),
                     error: h.error.clone(),
+                    error_code: h.verdict.map(|v| v.error_code.to_owned()),
+                    retryable: h.verdict.map(|v| v.retryable),
+                    skipped: h.skipped,
                 })
                 .collect(),
         };
@@ -459,6 +377,9 @@ pub fn print_sftp_batch(
                 h.bytes,
                 h.duration_ms
             )?;
+            if let Some(count) = h.skipped.filter(|count| *count > 0) {
+                writeln!(out, "      {}", t(Message::TransferSkipped { count }))?;
+            }
         } else {
             let err = h.error.as_deref().unwrap_or("error");
             write_host_error(&mut out, &h.name, err)?;
@@ -539,15 +460,18 @@ pub fn print_tunnel_listening_json(
 #[must_use]
 pub fn build_tunnel_closed(input: TunnelClosedInput<'_>) -> TunnelClosedJson {
     TunnelClosedJson {
-        // An accept-error shutdown is not a clean lifetime, even though the process
-        // still exits 0 for having bound successfully.
-        ok: !matches!(input.reason, TunnelCloseReason::AcceptError),
+        // Both endings cut the lifetime short, and the process exits 74 after them.
+        ok: !matches!(
+            input.reason,
+            TunnelCloseReason::AcceptError | TunnelCloseReason::SessionClosed
+        ),
         event: "tunnel_closed".into(),
         vps: input.vps.to_string(),
         reason: input.reason,
         bind: input.bind.to_string(),
         local_port: input.local_port,
         forwards_served: input.forwards_served,
+        forwards_failed: input.forwards_failed,
         capacity_waits: input.capacity_waits,
         duration_ms: input.duration_ms,
         mode: input.mode.to_string(),
@@ -556,7 +480,7 @@ pub fn build_tunnel_closed(input: TunnelClosedInput<'_>) -> TunnelClosedJson {
 
 /// Inputs for [`build_tunnel_closed`].
 ///
-/// B3: three of the eight fields are bare `u64` counters and one is a `u16`
+/// B3: four of the nine fields are bare `u64` counters and one is a `u16`
 /// port. Passed positionally, swapping `forwards_served` with `capacity_waits`
 /// compiles and produces a plausible-looking event that misreports the tunnel's
 /// lifetime — the exact class of silent wrongness the suppressed
@@ -570,8 +494,10 @@ pub struct TunnelClosedInput<'a> {
     pub bind: &'a str,
     /// Effective local port (OS-assigned when `0` was requested).
     pub local_port: u16,
-    /// Connections accepted over the tunnel's lifetime.
+    /// Connections handed to a forward over the tunnel's lifetime.
     pub forwards_served: u64,
+    /// Those of `forwards_served` that never reached the destination.
+    pub forwards_failed: u64,
     /// Times an accept waited on the concurrency semaphore.
     pub capacity_waits: u64,
     /// Wall lifetime in milliseconds.
@@ -583,7 +509,7 @@ pub struct TunnelClosedInput<'a> {
 /// Emits the `tunnel_closed` shutdown event (G-TUN-R07).
 ///
 /// Always emitted, including on the happy deadline path, so an agent can tell the
-/// three endings apart instead of inferring them from a shared exit 0.
+/// endings apart instead of inferring them from the exit code.
 ///
 /// # Errors
 /// Serialization or stdout I/O (including `BrokenPipe`).

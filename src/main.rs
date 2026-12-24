@@ -5,7 +5,7 @@
 //!
 //! Keeps logic minimal (G-IO-11 thin main):
 //! 1. Optional `human_panic` in release
-//! 2. **Signal handlers** (SIGINT/SIGTERM) — before any worker threads
+//! 2. **Signal handlers** (SIGINT/SIGTERM/SIGHUP) — before any worker threads
 //! 3. Build Tokio `multi_thread` runtime (capped workers)
 //! 4. `block_on(ssh_cli::run())`
 //! 5. Flush stdout
@@ -14,10 +14,10 @@
 //!
 //! # Graceful shutdown (one-shot)
 //!
-//! 1. Cooperative cancel flags set by SIGINT/SIGTERM (see `signals`).
+//! 1. Cooperative cancel flags set by SIGINT/SIGTERM/SIGHUP (see `signals`).
 //! 2. Command paths return after polling `should_stop` / disconnecting SSH.
 //! 3. This `main` flushes stdout, maps the result to an exit code, shuts the
-//!    runtime down, then exits **0** / **130** / **141** / **143** / domain codes.
+//!    runtime down, then exits **0** / **129** / **130** / **141** / **143** / domain codes.
 //!
 //! `process::exit` is used only **after** flush + runtime shutdown so buffers
 //! and worker threads are not abandoned mid-write.

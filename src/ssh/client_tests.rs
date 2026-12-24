@@ -93,6 +93,8 @@ fn execution_output_debug_does_not_crash() {
         truncated_stdout: false,
         truncated_stderr: false,
         duration_ms: 42,
+        stdout_raw: None,
+        stderr_raw: None,
     };
     let _ = format!("{s:?}");
 }

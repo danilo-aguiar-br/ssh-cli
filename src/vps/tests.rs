@@ -102,6 +102,8 @@ async fn sudo_exec_with_client_ok() {
             truncated_stdout: false,
             truncated_stderr: false,
             duration_ms: 1,
+            stdout_raw: None,
+            stderr_raw: None,
         })
     });
     mock.expect_disconnect().returning(|| Ok(()));

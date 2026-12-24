@@ -42,6 +42,14 @@
       "should_trigger": true
     },
     {
+      "query": "look at the nginx log on my server and tell me why the site is down",
+      "should_trigger": true
+    },
+    {
+      "query": "send this backup file to the three machines and check the free disk space on each one",
+      "should_trigger": true
+    },
+    {
       "query": "write a react component that fetches weather from a public api",
       "should_trigger": false
     },

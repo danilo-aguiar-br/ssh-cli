@@ -252,14 +252,15 @@ fn every_variant_has_both_language_arms() {
 /// and `--lang pt-BR` produced byte-identical output. This pins the seam.
 #[test]
 fn error_emitter_localizes_text_but_not_the_json_envelope() {
-    let lib = fs::read_to_string(workspace_root().join("src/lib.rs")).expect("read src/lib.rs");
-    let start = lib
+    let source = fs::read_to_string(workspace_root().join("src/exit_report.rs"))
+        .expect("read src/exit_report.rs");
+    let start = source
         .find("fn emit_resolved_ssh_error")
         .expect("emit_resolved_ssh_error must exist");
     // Bound the slice to the function's own closing brace rather than a fixed
     // 1600-byte window: a window silently slides off the target as the function
     // grows, and the assertions below would then pass on unrelated code.
-    let rest = &lib[start..];
+    let rest = &source[start..];
     let body_end = rest.find("\n}\n").map_or(rest.len(), |off| off + 2);
     let body = &rest[..body_end];
     assert!(

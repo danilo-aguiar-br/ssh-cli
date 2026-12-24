@@ -41,7 +41,7 @@
       "description": "Map of host name → host object (redacted or with secrets)",
       "additionalProperties": {
         "type": "object",
-        "description": "One exported host. Seven fields are conditional and vanish when unset rather than appearing empty: tags, tls, tls_sni, tls_client_cert, tls_client_key, use_agent, agent_socket. The remaining fields are always present, with `null` for an unset optional secret or path.",
+        "description": "One exported host. Eight fields are conditional and vanish when unset rather than appearing empty: tags, tls, tls_sni, tls_client_cert, tls_client_key, tls_ca, use_agent, agent_socket. The remaining fields are always present, with `null` for an unset optional secret or path.",
         "additionalProperties": false,
         "required": [
           "name",
@@ -113,11 +113,13 @@
           },
           "max_command_chars": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Longest command accepted for this host, in characters. 0 means no limit."
           },
           "max_output_chars": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Longest output kept per stream for this host, in characters. 0 means no limit."
           },
           "disable_sudo": {
             "type": "boolean"
@@ -152,6 +154,10 @@
           "tls_client_key": {
             "type": "string",
             "description": "Path of the mTLS client key, never key material. Omitted when unset."
+          },
+          "tls_ca": {
+            "type": "string",
+            "description": "Path of the PEM file with the only CAs trusted for this host. Omitted when unset."
           },
           "use_agent": {
             "type": "boolean",

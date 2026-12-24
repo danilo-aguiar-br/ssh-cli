@@ -104,6 +104,9 @@ pub struct ImportHostEntry {
     /// mTLS key path.
     #[serde(default)]
     pub tls_client_key: Option<String>,
+    /// Path of the PEM with the only trusted CAs.
+    #[serde(default)]
+    pub tls_ca: Option<String>,
 }
 
 impl ImportHostEntry {
@@ -163,6 +166,7 @@ impl ImportHostEntry {
         record.tls_sni = self.tls_sni;
         record.tls_client_cert = self.tls_client_cert;
         record.tls_client_key = self.tls_client_key;
+        record.tls_ca = self.tls_ca;
         // Agent auth round-trips: without these two lines an export from an
         // agent-authenticated host imported as a host with no working auth.
         record.use_agent = self.use_agent.unwrap_or(false);

@@ -97,11 +97,11 @@
             },
             "secrets_at_rest": {
               "type": "string",
-              "description": "encrypted or plaintext"
+              "description": "plaintext when any stored secret is in plaintext, encrypted when all are sealed; with no stored secret, whether the next one would be encrypted"
             },
             "secrets_key_source": {
               "type": "string",
-              "description": "none | file | keyring | xdg_file (`env` is reserved and never reported, because a key from the environment is rejected)"
+              "description": "Source of the key that opened the registry, or the one the flags select when nothing is sealed: none | file | keyring | xdg_file (`env` is reserved and never reported, because a key from the environment is rejected)"
             },
             "secrets_key_file": {
               "type": "string"
@@ -207,6 +207,20 @@
                           "string",
                           "null"
                         ]
+                      },
+                      "error_code": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "stable code of the failure, the same set as error-envelope.schema.json plus `not_attempted` for a host `--fail-fast` left out; null when the probe succeeded"
+                      },
+                      "retryable": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ],
+                        "description": "whether repeating only this host may succeed; null when the probe succeeded"
                       }
                     }
                   }

@@ -57,6 +57,19 @@ fn cmd(tmp: &TempDir) -> Command {
     c
 }
 
+/// A loopback port that nobody listens on.
+///
+/// The kernel picks a free one and the listener is dropped at once, so a dial is refused
+/// even on a machine that runs its own SSH server on port 22.
+fn closed_port() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    listener
+        .local_addr()
+        .expect("local address")
+        .port()
+        .to_string()
+}
+
 /// Every non-hidden long flag the command tree publishes.
 ///
 /// Read from `ssh-cli commands --json` instead of a hand-held list: a literal list would
@@ -363,6 +376,7 @@ fn print_challenge_is_required_by_acme_issue() {
 #[test]
 fn fail_fast_is_wired_into_the_batch_runner() {
     let tmp = TempDir::new().expect("tempdir");
+    let port = closed_port();
     for name in ["ff1", "ff2", "ff3"] {
         cmd(&tmp)
             .args([
@@ -372,6 +386,8 @@ fn fail_fast_is_wired_into_the_batch_runner() {
                 name,
                 "--host",
                 "127.0.0.1",
+                "--port",
+                &port,
                 "--user",
                 "u",
                 "--password-stdin",
@@ -593,6 +609,8 @@ fn replace_host_key_is_recognised() {
             "kh",
             "--host",
             "127.0.0.1",
+            "--port",
+            &closed_port(),
             "--user",
             "u",
             "--password-stdin",
@@ -732,9 +750,9 @@ fn enable_sudo_undoes_disable_sudo() {
 
 /// `--description` must reach the command that goes on the wire.
 ///
-/// Recognising the flag is not the contract; appending it as the shell comment is.
+/// Recognising the flag is not the contract; sending it as a shell comment is.
 /// The observable without a server is the command-length guard: the host below caps the
-/// command at 20 characters, and `true` alone is 4. When the description is appended the
+/// command at 20 characters, and `true` alone is 4. When the description is sent too, the
 /// same invocation is refused as too long, which can only happen if the description
 /// became part of the command. The sanitization of line breaks is pinned directly by
 /// `description_sanitizes_line_breaks` in `src/ssh/packing.rs`.
@@ -749,6 +767,8 @@ fn description_is_accepted_on_the_exec_family() {
             "desc-host",
             "--host",
             "127.0.0.1",
+            "--port",
+            &closed_port(),
             "--user",
             "u",
             "--password-stdin",
@@ -772,7 +792,7 @@ fn description_is_accepted_on_the_exec_family() {
         String::from_utf8_lossy(&plain.stderr)
     );
 
-    // With it, the same command is over the cap, which proves it was appended.
+    // With it, the same command is over the cap, which proves it goes along.
     let with_description = cmd(&tmp)
         .args([
             "exec",
@@ -793,7 +813,7 @@ fn description_is_accepted_on_the_exec_family() {
     assert_eq!(
         with_description.status.code(),
         Some(64),
-        "the description must be appended to the command, making it exceed the cap: \
+        "the description must go with the command, making it exceed the cap: \
          {stderr}"
     );
     assert!(

@@ -56,12 +56,12 @@ pub fn validate_remote_path(path: &str) -> SshCliResult<()> {
 pub fn validate_entry_name(name: &str) -> SshCliResult<()> {
     if name.is_empty() {
         return Err(SshCliError::InvalidArgument(
-            "sftp entry name must not be empty".into(),
+            "entry name must not be empty".into(),
         ));
     }
     if name == "." || name == ".." {
         return Err(SshCliError::InvalidArgument(format!(
-            "sftp entry name refuses relative segment: {name}"
+            "entry name refuses relative segment: {name}"
         )));
     }
     if name
@@ -69,10 +69,50 @@ pub fn validate_entry_name(name: &str) -> SshCliResult<()> {
         .any(|c| c.is_control() || c == '\0' || c == '/' || c == '\\')
     {
         return Err(SshCliError::InvalidArgument(format!(
-            "sftp entry name must not contain controls or path separators: {name}"
+            "entry name must not contain controls or path separators: {name:?}"
         )));
     }
     Ok(())
+}
+
+/// Validates the name of an entry that a server listed.
+///
+/// `russh-sftp` replaces every byte outside UTF-8 before this CLI sees the name, so two
+/// files could arrive as one. The replacement character is the only trace of it.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] when the name is altered or unsafe.
+pub fn validate_listed_name(name: &str) -> SshCliResult<()> {
+    if name.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(SshCliError::InvalidArgument(format!(
+            "remote file name is not valid UTF-8 and cannot be kept as it is: {name:?}"
+        )));
+    }
+    validate_entry_name(name)
+}
+
+/// Remote path as typed, for scp and sftp, which carry it as text.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] when it is not UTF-8: converting it would name another
+/// file.
+pub fn remote_str(remote: &std::path::Path) -> SshCliResult<String> {
+    remote.to_str().map(str::to_owned).ok_or_else(|| {
+        SshCliError::InvalidArgument(format!("remote path is not valid UTF-8: {remote:?}"))
+    })
+}
+
+/// Name of a local entry as it will be sent to the server.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] when the name is not UTF-8: converting it would merge
+/// different files into one name.
+pub fn utf8_entry_name(name: &std::ffi::OsStr) -> SshCliResult<&str> {
+    name.to_str().ok_or_else(|| {
+        SshCliError::InvalidArgument(format!(
+            "local file name is not valid UTF-8 and cannot be sent as it is: {name:?}"
+        ))
+    })
 }
 
 /// Joins a remote directory and a file name with `/` (SFTP POSIX).
@@ -129,34 +169,97 @@ pub fn remote_is_under(root: &str, candidate: &str) -> bool {
 /// Ensures a local path stays under an intended destination root.
 ///
 /// Component-wise comparison (does not require the path to exist yet).
-/// Rejects any `..` (`ParentDir`) in `candidate` so joins cannot climb out.
+/// Rejects any `..` (`ParentDir`) after `root` so joins cannot climb out. The root
+/// itself is what the user typed, so `../out` is a legitimate destination.
 ///
 /// # Errors
 /// [`SshCliError::InvalidArgument`] when the path escapes the root.
 pub fn ensure_local_under(root: &std::path::Path, candidate: &std::path::Path) -> SshCliResult<()> {
     use std::path::Component;
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(SshCliError::InvalidArgument(format!(
-            "sftp local path must not contain '..': {}",
-            candidate.display()
-        )));
-    }
     let root_c = root.components().collect::<Vec<_>>();
     let cand_c = candidate.components().collect::<Vec<_>>();
-    if cand_c.len() < root_c.len() {
+    if !cand_c.starts_with(&root_c) {
         return Err(SshCliError::InvalidArgument(format!(
-            "sftp local path escapes destination root: {}",
+            "local path escapes destination root: {}",
             candidate.display()
         )));
     }
-    if cand_c[..root_c.len()] != root_c[..] {
+    if cand_c[root_c.len()..].contains(&Component::ParentDir) {
         return Err(SshCliError::InvalidArgument(format!(
-            "sftp local path escapes destination root: {}",
+            "local path must not contain '..': {}",
             candidate.display()
         )));
+    }
+    Ok(())
+}
+
+/// Name of a host as one component of a local path.
+///
+/// A name written by hand in the registry may hold a separator or be `..`, and would lead
+/// the download out of its folder. Percent-encoding keeps two different names apart, so no
+/// host writes over the file of another one.
+#[must_use]
+pub fn host_path_component(host: &str) -> String {
+    let safe = host
+        .replace('%', "%25")
+        .replace('/', "%2F")
+        .replace('\\', "%5C");
+    if safe.trim_matches('.').is_empty() {
+        safe.replacen('.', "%2E", 1)
+    } else {
+        safe
+    }
+}
+
+/// Local destination of one remote file in a multi-file download (scp and sftp).
+///
+/// The name comes from the remote path under the rules of the server (`windows`) and
+/// is validated before the join. `fallback` names a path without a basename, except
+/// on a Windows server, where that path is refused.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] when the path has no usable or safe file name.
+pub fn local_download_path(
+    local_dir: &std::path::Path,
+    remote: &std::path::Path,
+    windows: bool,
+    fallback: &str,
+) -> SshCliResult<std::path::PathBuf> {
+    let name = match crate::ssh::remote_platform::remote_basename(remote, windows) {
+        Some(name) => name,
+        None if windows => {
+            return Err(SshCliError::InvalidArgument(format!(
+                "remote path has no file name: {}",
+                remote.display()
+            )))
+        }
+        None => fallback.to_owned(),
+    };
+    validate_entry_name(&name)?;
+    let local = local_dir.join(&name);
+    ensure_local_under(local_dir, &local)?;
+    Ok(local)
+}
+
+/// Refuses sources that would end up under the same name in one destination folder.
+///
+/// Without it the last one silently replaces the others and the copy reports success.
+/// Pass the final names, as the side that receives the files will see them.
+///
+/// # Errors
+/// [`SshCliError::InvalidArgument`] naming the first repeated name.
+pub fn ensure_distinct_names<S: AsRef<str>>(
+    names: impl IntoIterator<Item = S>,
+) -> SshCliResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        let name = name.as_ref();
+        if !seen.insert(name.to_owned()) {
+            return Err(SshCliError::InvalidArgument(format!(
+                "more than one source would be written as {name:?}; copy them separately \
+                 or rename one"
+            )));
+        }
     }
     Ok(())
 }
